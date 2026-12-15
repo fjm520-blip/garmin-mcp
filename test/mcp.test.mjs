@@ -46,7 +46,12 @@ test("handles MCP tools/list via ?token= query param", async () => {
   assert.equal(res.status, 200);
   const data = await res.json();
   const names = data.result.tools.map((t) => t.name);
-  assert.deepEqual(names, ["get_garmin_health", "get_garmin_activities"]);
+  assert.deepEqual(names, [
+    "get_garmin_health",
+    "get_garmin_activities",
+    "get_activity_running_dynamics",
+    "get_fitness_metrics",
+  ]);
 });
 
 test("handles tools/call get_garmin_health with mocked Garmin API", async () => {
@@ -317,7 +322,7 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     );
   res = await callList(tokens.access_token);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).result.tools.length, 2);
+  assert.equal((await res.json()).result.tools.length, 4);
 
   // refresh token must NOT work as access token
   assert.equal((await callList(tokens.refresh_token)).status, 401);
@@ -433,6 +438,190 @@ test("get_garmin_health returns extended fields (and nulls when missing)", async
       assert.equal(e[k], null, k);
     }
     assert.equal("water_ml" in e, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handles tools/call get_activity_running_dynamics (explicit and auto latest running)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("/activitylist-service/activities/search/activities")) {
+      return new Response(
+        JSON.stringify([
+          {
+            activityId: 987654321,
+            activityName: "Morning Tempo Run",
+            activityType: { typeKey: "running" },
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith("/activity-service/activity/987654321")) {
+      return new Response(
+        JSON.stringify({
+          activityId: 987654321,
+          activityName: "Morning Tempo Run",
+          summaryDTO: {
+            startTimeLocal: "2026-12-15 06:30:00",
+            averageHR: 158,
+            maxHR: 176,
+            averageRunCadence: 89.5, // single-foot cadence -> 179.0 spm
+            groundContactTime: 242.4,
+            verticalOscillation: 8.35,
+            verticalRatio: 7.42,
+            trainingEffect: 3.6,
+            anaerobicTrainingEffect: 1.4,
+            activityTrainingLoad: 128.5,
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith("/activity-service/activity/987654321/splits")) {
+      return new Response(
+        JSON.stringify({
+          activityId: 987654321,
+          lapDTOs: [
+            {
+              lapIndex: 1,
+              distance: 1000,
+              duration: 285.2,
+              averageSpeed: 3.506,
+              averageHR: 152,
+              averageRunCadence: 88.5,
+            },
+            {
+              lapIndex: 2,
+              distance: 1000,
+              duration: 270.0,
+              averageSpeed: 3.704,
+              averageHR: 164,
+              averageRunCadence: 180.0, // already double-foot
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    // 1. Auto-fetch latest running activity (no activity_id)
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "get_activity_running_dynamics",
+            arguments: {},
+          },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    const payload = JSON.parse(rpc.result.content[0].text);
+    assert.equal(payload.activity_id, 987654321);
+    assert.equal(payload.avg_hr, 158);
+    assert.equal(payload.max_hr, 176);
+    assert.equal(payload.avg_cadence_spm, 179);
+    assert.equal(payload.avg_ground_contact_time_ms, 242.4);
+    assert.equal(payload.avg_vertical_oscillation_cm, 8.35);
+    assert.equal(payload.avg_vertical_ratio_pct, 7.42);
+    assert.equal(payload.aerobic_te, 3.6);
+    assert.equal(payload.anaerobic_te, 1.4);
+    assert.equal(payload.exercise_load, 128.5);
+    assert.equal(payload.laps.length, 2);
+    assert.deepEqual(payload.laps[0], {
+      lap_index: 1,
+      distance_m: 1000,
+      duration_s: 285.2,
+      avg_speed_mps: 3.506,
+      avg_hr: 152,
+      avg_cadence_spm: 177,
+    });
+    assert.equal(payload.laps[1].avg_cadence_spm, 180);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handles tools/call get_fitness_metrics with VO2 max and lactate threshold pace", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("/metrics-service/metrics/maxmet/latest/2026-12-15")) {
+      return new Response(
+        JSON.stringify({
+          generic: {
+            calendarDate: "2026-12-14",
+            vo2MaxPreciseValue: 54.6,
+            vo2MaxValue: 55,
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/biometric-service/biometric/latestLactateThreshold")) {
+      return new Response(
+        JSON.stringify([
+          {
+            sport: "RUNNING",
+            heartRate: 171,
+            speed: 0.385, // 3.85 m/s -> 4'20"/km
+            date: "2026-12-10T07:15:00.0",
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: {
+            name: "get_fitness_metrics",
+            arguments: { target_date: "2026-12-15" },
+          },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    const payload = JSON.parse(rpc.result.content[0].text);
+    assert.equal(payload.target_date, "2026-12-15");
+    assert.equal(payload.vo2_max, 54.6);
+    assert.equal(payload.vo2_max_updated_date, "2026-12-14");
+    assert.equal(payload.lactate_threshold_hr, 171);
+    assert.equal(payload.lactate_threshold_pace, `4'20"/km`);
+    assert.equal(payload.lactate_threshold_updated_date, "2026-12-10");
+    assert.equal(payload.updated_date, "2026-12-10");
   } finally {
     globalThis.fetch = originalFetch;
   }

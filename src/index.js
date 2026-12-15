@@ -38,6 +38,36 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "get_activity_running_dynamics",
+    description:
+      "Read-only query of running dynamics, training effect, exercise load, and per-km lap splits for a Garmin running activity. Automatically fetches the latest running activity if activity_id is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        activity_id: {
+          type: "string",
+          description:
+            "Garmin activity ID (optional; if omitted, automatically fetches the latest running activity).",
+        },
+      },
+    },
+  },
+  {
+    name: "get_fitness_metrics",
+    description:
+      "Read-only query of Garmin fitness metrics: precise VO2 max, latest lactate threshold heart rate, lactate threshold pace (M'SS\"/km), and updated date.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target_date: {
+          type: "string",
+          description:
+            "Target date in YYYY-MM-DD, or 'today' / 'yesterday' (defaults to today in configured timezone).",
+        },
+      },
+    },
+  },
 ];
 
 const CORS_HEADERS = {
@@ -544,6 +574,49 @@ function pct(part, total) {
   return Number(((part / total) * 100).toFixed(1));
 }
 
+/** Round a finite number to the given decimal places; null otherwise. */
+function roundNum(val, decimals = 1) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  return Number(val.toFixed(decimals));
+}
+
+/**
+ * Normalize running cadence to double-foot steps per minute (spm).
+ * Raw single-foot cadence (< 120) is multiplied by 2.
+ */
+function toDoubleFootCadence(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  const spm = raw < 120 ? raw * 2 : raw;
+  return Number(spm.toFixed(1));
+}
+
+/**
+ * Convert speed to running pace formatted as M'SS"/km.
+ * When allowDecimeterScale is true, values < 1.2 (Garmin biometric 0.1 m/s unit) are scaled by 10.
+ */
+function formatPacePerKm(rawSpeed, { allowDecimeterScale = false } = {}) {
+  if (typeof rawSpeed !== "number" || !Number.isFinite(rawSpeed) || rawSpeed <= 0) {
+    return null;
+  }
+  const speedMps = allowDecimeterScale && rawSpeed < 1.2 ? rawSpeed * 10 : rawSpeed;
+  const totalSec = Math.round(1000 / speedMps);
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = totalSec % 60;
+  return `${minutes}'${String(seconds).padStart(2, "0")}"/km`;
+}
+
+/** Normalize a Garmin date/timestamp value to YYYY-MM-DD when possible. */
+function formatDateOnly(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return new Date(val).toISOString().slice(0, 10);
+  }
+  const s = String(val).trim();
+  if (!s) return null;
+  const match = s.match(/^\d{4}-\d{2}-\d{2}/);
+  return match ? match[0] : s;
+}
+
 /**
  * Format a Garmin timestamp as local "YYYY-MM-DDTHH:mm".
  * Accepts epoch-ms "local" values (local wall clock encoded as UTC), epoch-ms GMT
@@ -699,6 +772,7 @@ async function getGarminActivities(limitInput, env) {
 
   if (!Array.isArray(raw)) return raw;
   return raw.map((act) => ({
+    activity_id: act.activityId ?? null,
     name: act.activityName || "Activity",
     type: act.activityType?.typeKey || null,
     start_time_local: act.startTimeLocal || null,
@@ -707,6 +781,228 @@ async function getGarminActivities(limitInput, env) {
     calories: act.calories ?? null,
     avg_hr: act.averageHR ?? null,
   }));
+}
+
+/**
+ * Fetch running dynamics, training effect, exercise load, and per-km laps
+ * for a specific activity or the latest running activity.
+ */
+async function getActivityRunningDynamics(activityIdInput, env) {
+  let activityId =
+    activityIdInput !== undefined &&
+    activityIdInput !== null &&
+    String(activityIdInput).trim() !== ""
+      ? String(activityIdInput).trim()
+      : null;
+
+  if (!activityId) {
+    let list = await fetchGarmin(
+      "/activitylist-service/activities/search/activities?start=0&limit=1&activityType=running",
+      env
+    );
+    let latestRun = Array.isArray(list) ? list[0] : null;
+
+    if (!latestRun) {
+      const fallbackList = await fetchGarmin(
+        "/activitylist-service/activities/search/activities?start=0&limit=20",
+        env
+      );
+      if (Array.isArray(fallbackList)) {
+        latestRun = fallbackList.find((act) =>
+          (act.activityType?.typeKey || "").toLowerCase().includes("running")
+        );
+      } else if (fallbackList?.__upstreamError && !list?.__upstreamError) {
+        list = fallbackList;
+      }
+    }
+
+    if (!latestRun?.activityId) {
+      const errMsg = upstreamError("activity_list", list);
+      return {
+        error: errMsg
+          ? `Failed to find latest running activity (${errMsg})`
+          : "No recent running activity found.",
+      };
+    }
+    activityId = String(latestRun.activityId);
+  }
+
+  const encodedId = encodeURIComponent(activityId);
+  const [detailData, splitsData] = await Promise.all([
+    fetchGarmin(`/activity-service/activity/${encodedId}`, env),
+    fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
+  ]);
+
+  const errors = {};
+  for (const [label, result] of [
+    ["activity_detail", detailData],
+    ["activity_splits", splitsData],
+  ]) {
+    const msg = upstreamError(label, result);
+    if (msg) errors[label] = msg;
+  }
+
+  const ok = (r) => (r?.__upstreamError ? null : r);
+  const detail = ok(detailData) || {};
+  const summary = detail.summaryDTO || detail;
+  const splits = ok(splitsData);
+  const rawLaps = Array.isArray(splits?.lapDTOs)
+    ? splits.lapDTOs
+    : Array.isArray(splits)
+      ? splits
+      : [];
+
+  const result = {
+    activity_id: pick(detail.activityId, Number(activityId) || activityId),
+    activity_name: pick(detail.activityName, summary.activityName),
+    start_time_local: pick(summary.startTimeLocal, detail.startTimeLocal),
+    avg_hr: roundNum(pick(summary.averageHR, detail.averageHR), 1),
+    max_hr: roundNum(pick(summary.maxHR, detail.maxHR), 1),
+    avg_cadence_spm: toDoubleFootCadence(
+      pick(
+        summary.averageRunCadence,
+        summary.averageRunningCadenceInStepsPerMinute,
+        detail.averageRunCadence,
+        detail.averageRunningCadenceInStepsPerMinute
+      )
+    ),
+    avg_ground_contact_time_ms: roundNum(
+      pick(
+        summary.groundContactTime,
+        summary.avgGroundContactTime,
+        detail.groundContactTime,
+        detail.avgGroundContactTime
+      ),
+      1
+    ),
+    avg_vertical_oscillation_cm: roundNum(
+      pick(
+        summary.verticalOscillation,
+        summary.avgVerticalOscillation,
+        detail.verticalOscillation,
+        detail.avgVerticalOscillation
+      ),
+      2
+    ),
+    avg_vertical_ratio_pct: roundNum(
+      pick(
+        summary.verticalRatio,
+        summary.avgVerticalRatio,
+        detail.verticalRatio,
+        detail.avgVerticalRatio
+      ),
+      2
+    ),
+    aerobic_te: roundNum(
+      pick(
+        summary.trainingEffect,
+        summary.aerobicTrainingEffect,
+        detail.trainingEffect,
+        detail.aerobicTrainingEffect
+      ),
+      1
+    ),
+    anaerobic_te: roundNum(
+      pick(summary.anaerobicTrainingEffect, detail.anaerobicTrainingEffect),
+      1
+    ),
+    exercise_load: roundNum(
+      pick(
+        summary.activityTrainingLoad,
+        summary.exerciseLoad,
+        detail.activityTrainingLoad,
+        detail.exerciseLoad
+      ),
+      1
+    ),
+    laps: rawLaps.map((lap, idx) => ({
+      lap_index: pick(lap.lapIndex, idx + 1),
+      distance_m: roundNum(lap.distance, 1),
+      duration_s: roundNum(lap.duration, 1),
+      avg_speed_mps: roundNum(lap.averageSpeed, 3),
+      avg_hr: roundNum(lap.averageHR, 1),
+      avg_cadence_spm: toDoubleFootCadence(
+        pick(lap.averageRunCadence, lap.averageRunningCadenceInStepsPerMinute)
+      ),
+    })),
+  };
+
+  if (Object.keys(errors).length) result.errors = errors;
+  return result;
+}
+
+/**
+ * Fetch precise VO2 max and latest lactate threshold metrics.
+ */
+async function getFitnessMetrics(targetDateInput, env) {
+  const dateStr = resolveDate(targetDateInput, env.TIMEZONE || "Asia/Taipei");
+
+  const [maxMetData, ltData] = await Promise.all([
+    fetchGarmin(`/metrics-service/metrics/maxmet/latest/${dateStr}`, env),
+    fetchGarmin("/biometric-service/biometric/latestLactateThreshold", env),
+  ]);
+
+  const errors = {};
+  for (const [label, result] of [
+    ["vo2_max", maxMetData],
+    ["lactate_threshold", ltData],
+  ]) {
+    const msg = upstreamError(label, result);
+    if (msg) errors[label] = msg;
+  }
+
+  const ok = (r) => (r?.__upstreamError ? null : r);
+  const maxMetRaw = ok(maxMetData);
+  const maxMetEntry = Array.isArray(maxMetRaw) ? maxMetRaw[0] : maxMetRaw;
+  const generic = maxMetEntry?.generic || maxMetEntry || {};
+
+  const ltRaw = ok(ltData);
+  const ltEntries = Array.isArray(ltRaw)
+    ? ltRaw
+    : ltRaw && typeof ltRaw === "object"
+      ? [ltRaw]
+      : [];
+  const runningLt =
+    ltEntries.find((e) => String(e?.sport || "").toUpperCase() === "RUNNING") ||
+    ltEntries[0] ||
+    {};
+
+  const ltHr = pick(
+    runningLt.heartRate,
+    runningLt.lactateThresholdHeartRate,
+    ...ltEntries.map((e) => pick(e?.heartRate, e?.lactateThresholdHeartRate))
+  );
+  const ltSpeed = pick(
+    runningLt.speed,
+    runningLt.lactateThresholdSpeed,
+    ...ltEntries.map((e) => pick(e?.speed, e?.lactateThresholdSpeed))
+  );
+  const ltUpdatedDate = formatDateOnly(
+    pick(
+      runningLt.date,
+      runningLt.calendarDate,
+      runningLt.timestamp,
+      ...ltEntries.map((e) => pick(e?.date, e?.calendarDate, e?.timestamp))
+    )
+  );
+  const vo2MaxDate = formatDateOnly(
+    pick(generic.calendarDate, maxMetEntry?.calendarDate)
+  );
+
+  const result = {
+    target_date: dateStr,
+    vo2_max: roundNum(pick(generic.vo2MaxPreciseValue, generic.vo2MaxValue), 1),
+    vo2_max_updated_date: vo2MaxDate,
+    lactate_threshold_hr: roundNum(ltHr, 0),
+    lactate_threshold_pace: formatPacePerKm(ltSpeed, {
+      allowDecimeterScale: true,
+    }),
+    lactate_threshold_updated_date: ltUpdatedDate,
+    updated_date: pick(ltUpdatedDate, vo2MaxDate),
+  };
+
+  if (Object.keys(errors).length) result.errors = errors;
+  return result;
 }
 
 /**
@@ -748,6 +1044,10 @@ async function handleMcpPost(request, env) {
         data = await getGarminHealth(args.date, env);
       } else if (toolName === "get_garmin_activities") {
         data = await getGarminActivities(args.limit, env);
+      } else if (toolName === "get_activity_running_dynamics") {
+        data = await getActivityRunningDynamics(args.activity_id, env);
+      } else if (toolName === "get_fitness_metrics") {
+        data = await getFitnessMetrics(args.target_date, env);
       } else {
         return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
       }
