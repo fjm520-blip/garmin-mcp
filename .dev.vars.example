@@ -1,0 +1,3 @@
+# Copy to .dev.vars for local `npm run dev` (never commit .dev.vars)
+GARMIN_PERSONAL_API_KEY=your-garmin-personal-api-key
+MCP_ACCESS_TOKEN=any-long-random-password

@@ -1,0 +1,23 @@
+{
+  "name": "garmin-mcp",
+  "version": "1.0.0",
+  "description": "Zero-server, zero-Python Garmin Personal API MCP Server on Cloudflare Workers",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "test": "node --test test/mcp.test.mjs"
+  },
+  "license": "MIT",
+  "cloudflare": {
+    "bindings": {
+      "GARMIN_PERSONAL_API_KEY": {
+        "description": "Garmin Personal API Key. Create one at https://connect.garmin.com/app/settings/personalApiToken; it is shown only once."
+      },
+      "MCP_ACCESS_TOKEN": {
+        "description": "Any long random password you invent. It locks your personal MCP URL (used as ?token=... or Bearer header)."
+      }
+    }
+  }
+}

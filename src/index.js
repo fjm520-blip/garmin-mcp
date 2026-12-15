@@ -1,0 +1,809 @@
+/**
+ * Garmin Personal API MCP Server on Cloudflare Workers
+ * Zero-server, zero-Python, 100% free-tier compatible remote MCP & REST endpoint.
+ */
+
+const GARMIN_BASE_URL = "https://personal.connectapi.garmin.com";
+const TOKEN_TTL_MS = 5.5 * 60 * 60 * 1000; // Refresh slightly before 6h expiry
+
+let cachedBearerToken = null;
+let cachedTokenExpiresAt = 0;
+
+const MCP_TOOLS = [
+  {
+    name: "get_garmin_health",
+    description:
+      "Read-only query of daily Garmin health metrics: steps, calories, Body Battery, sleep duration/score, overnight HRV, and recent workout.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        date: {
+          type: "string",
+          description:
+            "Target date in YYYY-MM-DD, or 'today' / 'yesterday' (defaults to 'today').",
+        },
+      },
+    },
+  },
+  {
+    name: "get_garmin_activities",
+    description: "Read-only list of recent Garmin activities/workouts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          description: "Number of recent activities to fetch (1-20, default 5).",
+        },
+      },
+    },
+  },
+];
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "WWW-Authenticate",
+};
+
+/**
+ * Create a JSON HTTP response with CORS headers.
+ */
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+/**
+ * Create a JSON-RPC 2.0 response envelope.
+ */
+function jsonRpcResult(id, result) {
+  return jsonResponse({ jsonrpc: "2.0", id: id ?? null, result });
+}
+
+/**
+ * Create a JSON-RPC 2.0 error envelope.
+ */
+function jsonRpcError(id, code, message) {
+  return jsonResponse({
+    jsonrpc: "2.0",
+    id: id ?? null,
+    error: { code, message },
+  });
+}
+
+/**
+ * Resolve date keywords ('today', 'yesterday', or YYYY-MM-DD) in the target timezone.
+ */
+function resolveDate(input = "today", timeZone = "Asia/Taipei") {
+  const normalized = (input || "today").trim().toLowerCase();
+  const now = new Date();
+
+  if (normalized === "yesterday") {
+    now.setDate(now.getDate() - 1);
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
+    return normalized;
+  }
+
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+/**
+ * Validate incoming request: legacy MCP_ACCESS_TOKEN (?token= or Bearer),
+ * or a valid HMAC-signed OAuth access_token (Bearer).
+ */
+async function authorize(request, env) {
+  const expected = env.MCP_ACCESS_TOKEN;
+  if (!expected) {
+    return {
+      ok: false,
+      status: 500,
+      message: "Server misconfigured: MCP_ACCESS_TOKEN secret is not set.",
+    };
+  }
+
+  const url = new URL(request.url);
+  const queryToken = url.searchParams.get("token") || "";
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearerToken = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+
+  const [q, b] = await Promise.all([
+    queryToken ? safeEqual(queryToken, expected) : false,
+    bearerToken ? safeEqual(bearerToken, expected) : false,
+  ]);
+  if (q || b) return { ok: true };
+
+  if (bearerToken && (await verifyToken(bearerToken, expected, "access"))) {
+    return { ok: true };
+  }
+  return { ok: false, status: 401, message: "Unauthorized" };
+}
+
+// ---------------------------------------------------------------------------
+// Stateless single-user OAuth 2.1 + PKCE (HMAC-SHA256 signed tokens, no KV)
+// ---------------------------------------------------------------------------
+
+const CODE_TTL_S = 5 * 60;
+const ACCESS_TTL_S = 24 * 60 * 60;
+const REFRESH_TTL_S = 30 * 24 * 60 * 60;
+
+const enc = new TextEncoder();
+
+function b64urlEncode(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlDecode(str) {
+  const pad = "=".repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+async function hmacKey(secret) {
+  return crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+}
+
+/** Constant-time string comparison (compares fixed-length SHA-256 digests). */
+async function safeEqual(a, b) {
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(a ?? ""))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(b ?? ""))),
+  ]);
+  const x = new Uint8Array(da);
+  const y = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+/** Sign a payload into `<b64url(json)>.<b64url(hmac)>`. */
+async function signToken(payload, secret) {
+  const body = b64urlEncode(enc.encode(JSON.stringify(payload)));
+  const sig = await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(body));
+  return `${body}.${b64urlEncode(new Uint8Array(sig))}`;
+}
+
+/** Verify signature, expected type and expiry. Returns payload or null. */
+async function verifyToken(token, secret, typ) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  try {
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      await hmacKey(secret),
+      b64urlDecode(parts[1]),
+      enc.encode(parts[0])
+    );
+    if (!valid) return null;
+    const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[0])));
+    if (payload.typ !== typ) return null;
+    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+const nowS = () => Math.floor(Date.now() / 1000);
+
+function isHttpUrl(value) {
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+  );
+}
+
+function oauthJson(payload, status = 200, extra = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...CORS_HEADERS,
+      ...extra,
+    },
+  });
+}
+
+function oauthError(error, description, status = 400) {
+  return oauthJson({ error, error_description: description }, status);
+}
+
+function protectedResourceMetadata(origin) {
+  return oauthJson({
+    resource: `${origin}/mcp`,
+    authorization_servers: [origin],
+    bearer_methods_supported: ["header"],
+  });
+}
+
+function authorizationServerMetadata(origin) {
+  return oauthJson({
+    issuer: origin,
+    authorization_endpoint: `${origin}/authorize`,
+    token_endpoint: `${origin}/token`,
+    registration_endpoint: `${origin}/register`,
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+  });
+}
+
+/** POST /register — stateless Dynamic Client Registration (client_id is signed). */
+async function handleRegister(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return oauthError("invalid_client_metadata", "Body must be JSON");
+  }
+  const uris = body?.redirect_uris;
+  if (!Array.isArray(uris) || uris.length === 0 || !uris.every((u) => typeof u === "string" && isHttpUrl(u))) {
+    return oauthError("invalid_redirect_uri", "redirect_uris must be a non-empty array of http(s) URLs");
+  }
+  const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 100) : "MCP Client";
+  const issuedAt = nowS();
+  const clientId = await signToken(
+    { typ: "client", redirect_uris: uris, client_name: clientName, iat: issuedAt },
+    env.MCP_ACCESS_TOKEN
+  );
+  return oauthJson(
+    {
+      client_id: clientId,
+      client_id_issued_at: issuedAt,
+      client_name: clientName,
+      redirect_uris: uris,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    },
+    201
+  );
+}
+
+function authorizePage(params, { error = "", clientName = "" } = {}) {
+  const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope"]
+    .map((k) => `<input type="hidden" name="${k}" value="${escapeHtml(params[k] ?? "")}">`)
+    .join("\n    ");
+  const html = `<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garmin MCP 授權 / Authorize</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:420px;margin:12vh auto;padding:0 20px;color:#222}
+h1{font-size:1.3rem}code{word-break:break-all;background:#f2f2f2;padding:1px 4px;border-radius:4px}
+input[type=password]{width:100%;padding:10px;font-size:1rem;box-sizing:border-box;margin:8px 0}
+button{width:100%;padding:12px;font-size:1rem;border:0;border-radius:8px;background:#0b6bcb;color:#fff;cursor:pointer}
+.err{color:#b00020;margin:8px 0}
+</style></head><body>
+<h1>🔐 授權存取 Garmin 資料<br><small>Authorize access to your Garmin data</small></h1>
+<p>應用程式 / Client：<strong>${escapeHtml(clientName || params.client_id?.slice(0, 20) || "unknown")}</strong></p>
+<p>授權後將導回 / Redirect to：<br><code>${escapeHtml(params.redirect_uri)}</code></p>
+${error ? `<div class="err">${escapeHtml(error)}</div>` : ""}
+<form method="POST" action="/authorize">
+    ${hidden}
+<label>密碼 / Password (MCP_ACCESS_TOKEN)
+<input type="password" name="password" autocomplete="current-password" autofocus required></label>
+<button type="submit">允許授權 / Allow</button>
+</form></body></html>`;
+  return new Response(html, {
+    status: error ? 401 : 200,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
+/** Validate client_id (signed) and that redirect_uri is registered for it. */
+async function validateAuthorizeParams(params, env) {
+  const client = await verifyToken(params.client_id, env.MCP_ACCESS_TOKEN, "client");
+  if (!client) return { error: "Invalid client_id (please re-register the client)." };
+  if (!isHttpUrl(params.redirect_uri) || !client.redirect_uris.includes(params.redirect_uri)) {
+    return { error: "redirect_uri is not registered for this client." };
+  }
+  if (!params.code_challenge) return { error: "code_challenge is required (PKCE)." };
+  if ((params.code_challenge_method || "S256") !== "S256") {
+    return { error: "Only code_challenge_method=S256 is supported." };
+  }
+  return { client };
+}
+
+async function handleAuthorize(request, env) {
+  const url = new URL(request.url);
+
+  if (request.method === "GET") {
+    const params = Object.fromEntries(url.searchParams);
+    const v = await validateAuthorizeParams(params, env);
+    if (v.error) {
+      return new Response(v.error, { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    return authorizePage({ ...params, code_challenge_method: "S256" }, { clientName: v.client.client_name });
+  }
+
+  const form = new URLSearchParams(await request.text());
+  const params = Object.fromEntries(form);
+  const v = await validateAuthorizeParams(params, env);
+  if (v.error) {
+    return new Response(v.error, { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
+  if (!(await safeEqual(params.password, env.MCP_ACCESS_TOKEN))) {
+    return authorizePage(params, { error: "密碼錯誤 / Wrong password", clientName: v.client.client_name });
+  }
+
+  const code = await signToken(
+    {
+      typ: "code",
+      client_id: params.client_id,
+      redirect_uri: params.redirect_uri,
+      code_challenge: params.code_challenge,
+      code_challenge_method: "S256",
+      scope: params.scope || "",
+      exp: nowS() + CODE_TTL_S,
+    },
+    env.MCP_ACCESS_TOKEN
+  );
+  const target = new URL(params.redirect_uri);
+  target.searchParams.set("code", code);
+  if (params.state) target.searchParams.set("state", params.state);
+  return new Response(null, {
+    status: 302,
+    headers: { Location: target.toString(), "Cache-Control": "no-store" },
+  });
+}
+
+async function issueTokens(env, clientId, scope) {
+  const t = nowS();
+  const [access, refresh] = await Promise.all([
+    signToken({ typ: "access", client_id: clientId, scope, exp: t + ACCESS_TTL_S }, env.MCP_ACCESS_TOKEN),
+    signToken({ typ: "refresh", client_id: clientId, scope, exp: t + REFRESH_TTL_S }, env.MCP_ACCESS_TOKEN),
+  ]);
+  return oauthJson({
+    access_token: access,
+    token_type: "Bearer",
+    expires_in: ACCESS_TTL_S,
+    refresh_token: refresh,
+    scope,
+  });
+}
+
+async function handleToken(request, env) {
+  const form = new URLSearchParams(await request.text());
+  const grant = form.get("grant_type");
+
+  if (grant === "authorization_code") {
+    const payload = await verifyToken(form.get("code"), env.MCP_ACCESS_TOKEN, "code");
+    if (!payload) return oauthError("invalid_grant", "Invalid or expired authorization code");
+    if (form.get("redirect_uri") !== payload.redirect_uri) {
+      return oauthError("invalid_grant", "redirect_uri mismatch");
+    }
+    if (form.get("client_id") && form.get("client_id") !== payload.client_id) {
+      return oauthError("invalid_grant", "client_id mismatch");
+    }
+    const verifier = form.get("code_verifier") || "";
+    if (verifier.length < 43 || verifier.length > 128) {
+      return oauthError("invalid_grant", "Invalid code_verifier");
+    }
+    const digest = await crypto.subtle.digest("SHA-256", enc.encode(verifier));
+    if (!(await safeEqual(b64urlEncode(new Uint8Array(digest)), payload.code_challenge))) {
+      return oauthError("invalid_grant", "PKCE verification failed");
+    }
+    return issueTokens(env, payload.client_id, payload.scope);
+  }
+
+  if (grant === "refresh_token") {
+    const payload = await verifyToken(form.get("refresh_token"), env.MCP_ACCESS_TOKEN, "refresh");
+    if (!payload) return oauthError("invalid_grant", "Invalid or expired refresh token");
+    return issueTokens(env, payload.client_id, payload.scope);
+  }
+
+  return oauthError("unsupported_grant_type", "Use authorization_code or refresh_token");
+}
+
+/** Returns a Response for OAuth/discovery routes, or null if not an OAuth route. */
+async function handleOAuthRoutes(request, env, url) {
+  const p = url.pathname;
+  const origin = url.origin;
+  if (request.method === "GET") {
+    if (p === "/.well-known/oauth-protected-resource" || p === "/.well-known/oauth-protected-resource/mcp") {
+      return protectedResourceMetadata(origin);
+    }
+    if (p === "/.well-known/oauth-authorization-server") return authorizationServerMetadata(origin);
+  }
+  if (!env.MCP_ACCESS_TOKEN) return null;
+  if (p === "/register" && request.method === "POST") return handleRegister(request, env);
+  if (p === "/authorize" && (request.method === "GET" || request.method === "POST")) {
+    return handleAuthorize(request, env);
+  }
+  if (p === "/token" && request.method === "POST") return handleToken(request, env);
+  return null;
+}
+
+/**
+ * Exchange GARMIN_PERSONAL_API_KEY for a Garmin Bearer token, caching in isolate memory.
+ */
+async function getGarminToken(env, forceRefresh = false) {
+  if (!forceRefresh && cachedBearerToken && Date.now() < cachedTokenExpiresAt) {
+    return cachedBearerToken;
+  }
+
+  let rawKey = (env.GARMIN_PERSONAL_API_KEY || "").trim();
+  if (!rawKey) {
+    throw new Error("GARMIN_PERSONAL_API_KEY secret is not configured.");
+  }
+  if (rawKey.toLowerCase().startsWith("apikey ")) {
+    rawKey = rawKey.slice(7).trim();
+  }
+
+  const resp = await fetch(
+    `${GARMIN_BASE_URL}/personalapitoken-service/personal-api/personal-api-key/token`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `ApiKey ${rawKey}`,
+        Accept: "*/*",
+      },
+    }
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Garmin token exchange failed (HTTP ${resp.status})`);
+  }
+
+  let token = (await resp.text()).trim();
+  try {
+    const parsed = JSON.parse(token);
+    token = parsed.access_token || parsed.token || token;
+  } catch {
+    // Plaintext token string; keep as-is.
+  }
+
+  cachedBearerToken = token;
+  cachedTokenExpiresAt = Date.now() + TOKEN_TTL_MS;
+  return token;
+}
+
+/**
+ * Fetch a Garmin Personal API endpoint with automatic single retry on 401.
+ */
+async function fetchGarmin(path, env) {
+  const doFetch = async (token) =>
+    fetch(`${GARMIN_BASE_URL}${path}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+    });
+
+  let token = await getGarminToken(env, false);
+  let resp = await doFetch(token);
+
+  if (resp.status === 401) {
+    token = await getGarminToken(env, true);
+    resp = await doFetch(token);
+  }
+
+  if (!resp.ok) {
+    let detail = "";
+    try {
+      detail = (await resp.text()).slice(0, 300);
+    } catch {
+      // ignore body read failures
+    }
+    return { __upstreamError: true, status: resp.status, detail };
+  }
+  return resp.json();
+}
+
+/**
+ * Collect an upstream error message (or null) from a fetchGarmin() result.
+ */
+function upstreamError(label, result) {
+  if (!result?.__upstreamError) return null;
+  return `${label}: HTTP ${result.status}${result.detail ? ` ${result.detail}` : ""}`;
+}
+
+/** First non-null/undefined value among candidates, else null. */
+function pick(...vals) {
+  for (const v of vals) if (v !== undefined && v !== null) return v;
+  return null;
+}
+
+/** Percentage of part within total, 1 decimal; null if not computable. */
+function pct(part, total) {
+  if (typeof part !== "number" || !total || typeof total !== "number") return null;
+  return Number(((part / total) * 100).toFixed(1));
+}
+
+/**
+ * Format a Garmin timestamp as local "YYYY-MM-DDTHH:mm".
+ * Accepts epoch-ms "local" values (local wall clock encoded as UTC), epoch-ms GMT
+ * values (converted into timeZone), or ISO-like strings (passed through, trimmed).
+ */
+function formatLocalTime(localMs, gmtMs, timeZone) {
+  if (typeof localMs === "string") return localMs.slice(0, 16);
+  if (typeof localMs === "number") return new Date(localMs).toISOString().slice(0, 16);
+  if (typeof gmtMs === "number") {
+    const p = Object.fromEntries(
+      new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })
+        .formatToParts(new Date(gmtMs))
+        .map((x) => [x.type, x.value])
+    );
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+  }
+  return null;
+}
+
+/**
+ * Aggregate daily biometric metrics for a given date.
+ */
+async function getGarminHealth(dateInput, env, { debug = false } = {}) {
+  const dateStr = resolveDate(dateInput, env.TIMEZONE || "Asia/Taipei");
+
+  const [sumData, sleepData, hrvData] = await Promise.all([
+    fetchGarmin(
+      `/usersummary-service/v2/dailysummaries?startDate=${dateStr}&endDate=${dateStr}`,
+      env
+    ),
+    fetchGarmin(`/sleep-service/sleep/dailySleep?date=${dateStr}`, env),
+    fetchGarmin(`/hrv-service/hrv/${dateStr}`, env),
+  ]);
+
+  const errors = {};
+  for (const [label, result] of [
+    ["daily_summary", sumData],
+    ["sleep", sleepData],
+    ["hrv", hrvData],
+  ]) {
+    const msg = upstreamError(label, result);
+    if (msg) errors[label] = msg;
+  }
+
+  const ok = (r) => (r?.__upstreamError ? null : r);
+  const sumRaw = ok(sumData);
+  const sum =
+    (Array.isArray(sumRaw) ? sumRaw[0] : null) ||
+    sumRaw?.dailySummaries?.[0] ||
+    sumRaw?.summaries?.[0] ||
+    sumRaw?.data?.[0] ||
+    (sumRaw && !Array.isArray(sumRaw) ? sumRaw : null) ||
+    {};
+  const sleepDto = ok(sleepData)?.dailySleepDTO || ok(sleepData) || {};
+  const hrvSummary = ok(hrvData)?.hrvSummary || {};
+
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const deepS = sleepDto.deepSleepSeconds;
+  const remS = sleepDto.remSleepSeconds;
+  const lightS = sleepDto.lightSleepSeconds;
+  const stageTotal = [deepS, remS, lightS].every((v) => typeof v === "number")
+    ? deepS + remS + lightS
+    : null;
+  const sleepTotal = sleepDto.sleepTimeSeconds || stageTotal;
+  const baseline = hrvSummary.baseline || {};
+  const baseLow = pick(baseline.balancedLow, baseline.lowUpper);
+  const baseHigh = baseline.balancedUpper ?? null;
+
+  const result = {
+    date: dateStr,
+    steps: sum.movement?.steps?.value ?? sum.totalSteps ?? sum.steps ?? null,
+    resting_heart_rate:
+      sum.heartRate?.restingValue ?? sum.restingHeartRate ?? null,
+    stress_avg: sum.stress?.avgLevel ?? sum.averageStressLevel ?? null,
+    calories_total:
+      sum.calories?.burnedTotal ?? sum.totalKilocalories ?? null,
+    body_battery_latest:
+      sum.bodyBattery?.latestValue ?? sum.bodyBatteryMostRecentValue ?? null,
+    body_battery_max:
+      sum.bodyBattery?.maxValue ?? sum.bodyBatteryHighestValue ?? null,
+    sleep_hours: sleepDto.sleepTimeSeconds
+      ? Number((sleepDto.sleepTimeSeconds / 3600).toFixed(1))
+      : null,
+    sleep_score: sleepDto.sleepScores?.overall?.value ?? null,
+    hrv_last_night_avg: hrvSummary.lastNightAvg ?? null,
+    hrv_status: hrvSummary.status ?? null,
+
+    // --- Extended fields (null when absent) ---
+    calories_resting: pick(sum.calories?.burnedResting, sum.bmrKilocalories),
+    calories_active: pick(sum.calories?.burnedActive, sum.activeKilocalories),
+    distance_m: pick(
+      sum.movement?.steps?.distanceInMeters,
+      sum.movement?.distance?.value,
+      sum.totalDistanceMeters,
+      sum.distanceMeters
+    ),
+    step_goal: pick(sum.movement?.steps?.goal, sum.dailyStepGoal, sum.stepGoal),
+    body_battery_charged: pick(
+      sum.bodyBattery?.chargedValue,
+      sum.bodyBatteryChargedValue
+    ),
+    body_battery_drained: pick(
+      sum.bodyBattery?.drainedValue,
+      sum.bodyBatteryDrainedValue
+    ),
+    sleep_start: formatLocalTime(
+      sleepDto.sleepStartTimestampLocal,
+      sleepDto.sleepStartTimestampGMT,
+      tz
+    ),
+    sleep_end: formatLocalTime(
+      sleepDto.sleepEndTimestampLocal,
+      sleepDto.sleepEndTimestampGMT,
+      tz
+    ),
+    sleep_deep_pct: pct(deepS, sleepTotal),
+    sleep_rem_pct: pct(remS, sleepTotal),
+    sleep_light_pct: pct(lightS, sleepTotal),
+    awake_count: pick(sleepDto.awakeCount, sleepDto.awakeSleepCount),
+    hrv_weekly_avg: hrvSummary.weeklyAvg ?? null,
+    hrv_baseline:
+      baseLow !== null && baseHigh !== null ? { low: baseLow, high: baseHigh } : null,
+  };
+  const water = pick(
+    sum.hydration?.intakeInML,
+    sum.hydrationIntakeInML,
+    sum.hydrationIntake,
+    sum.waterIntakeInML
+  );
+  if (water !== null) result.water_ml = water;
+  if (Object.keys(errors).length) result.errors = errors;
+  if (debug) result.raw = { daily_summary: sumData, sleep: sleepData, hrv: hrvData };
+  return result;
+}
+
+/**
+ * Fetch recent Garmin activities.
+ */
+async function getGarminActivities(limitInput, env) {
+  const limit = Math.min(Math.max(Number(limitInput) || 5, 1), 20);
+  const raw = await fetchGarmin(
+    `/activitylist-service/activities/search/activities?start=0&limit=${limit}`,
+    env
+  );
+
+  if (!Array.isArray(raw)) return raw;
+  return raw.map((act) => ({
+    name: act.activityName || "Activity",
+    type: act.activityType?.typeKey || null,
+    start_time_local: act.startTimeLocal || null,
+    duration_minutes: act.duration ? Math.round(act.duration / 60) : 0,
+    distance_km: act.distance ? Number((act.distance / 1000).toFixed(2)) : 0,
+    calories: act.calories ?? null,
+    avg_hr: act.averageHR ?? null,
+  }));
+}
+
+/**
+ * Handle Streamable HTTP MCP JSON-RPC requests.
+ */
+async function handleMcpPost(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonRpcError(null, -32700, "Parse error: invalid JSON");
+  }
+
+  const { id, method, params = {} } = body;
+
+  if (method === "initialize") {
+    return jsonRpcResult(id, {
+      protocolVersion: "2024-11-05",
+      capabilities: { tools: {} },
+      serverInfo: { name: "garmin-mcp-worker", version: "1.0.0" },
+    });
+  }
+
+  if (method === "notifications/initialized") {
+    return new Response(null, { status: 202, headers: CORS_HEADERS });
+  }
+
+  if (method === "tools/list") {
+    return jsonRpcResult(id, { tools: MCP_TOOLS });
+  }
+
+  if (method === "tools/call") {
+    const toolName = params.name;
+    const args = params.arguments || {};
+
+    try {
+      let data;
+      if (toolName === "get_garmin_health") {
+        data = await getGarminHealth(args.date, env);
+      } else if (toolName === "get_garmin_activities") {
+        data = await getGarminActivities(args.limit, env);
+      } else {
+        return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
+      }
+
+      return jsonRpcResult(id, {
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+      });
+    } catch (err) {
+      return jsonRpcResult(id, {
+        isError: true,
+        content: [{ type: "text", text: `Error: ${err.message}` }],
+      });
+    }
+  }
+
+  return jsonRpcError(id, -32601, `Method not found: ${method}`);
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const oauthResponse = await handleOAuthRoutes(request, env, url);
+    if (oauthResponse) return oauthResponse;
+
+    const auth = await authorize(request, env);
+    if (!auth.ok) {
+      const res = jsonResponse({ error: auth.message }, auth.status);
+      if (auth.status === 401) {
+        res.headers.set(
+          "WWW-Authenticate",
+          `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"`
+        );
+      }
+      return res;
+    }
+
+    if (request.method === "POST" && (url.pathname === "/mcp" || url.pathname === "/")) {
+      return handleMcpPost(request, env);
+    }
+
+    if (request.method === "GET" && (url.pathname === "/health" || url.pathname === "/")) {
+      try {
+        const date = url.searchParams.get("date") || "today";
+        const data = await getGarminHealth(date, env, {
+          debug: url.searchParams.get("debug") === "1",
+        });
+        return jsonResponse(data);
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    return jsonResponse({ error: "Not found" }, 404);
+  },
+};

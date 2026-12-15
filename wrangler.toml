@@ -1,0 +1,11 @@
+name = "garmin-mcp"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+[vars]
+# Optional default timezone offset or label
+TIMEZONE = "Asia/Taipei"
+
+# Secrets to configure during Deploy to Cloudflare (or via `wrangler secret put`):
+# - GARMIN_PERSONAL_API_KEY: Your Garmin Connect Personal API Key
+# - MCP_ACCESS_TOKEN: Secret token to protect your personal MCP URL
