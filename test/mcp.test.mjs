@@ -566,15 +566,24 @@ test("handles tools/call get_fitness_metrics with VO2 max and lactate threshold 
     if (u.includes("/personal-api-key/token")) {
       return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
     }
-    if (u.includes("/metrics-service/metrics/maxmet/latest/2026-12-15")) {
+    if (u.includes("/metrics-service/metrics/maxmet/daily/2026-11-16/2026-12-15")) {
       return new Response(
-        JSON.stringify({
-          generic: {
-            calendarDate: "2026-12-14",
-            vo2MaxPreciseValue: 54.6,
-            vo2MaxValue: 55,
+        JSON.stringify([
+          {
+            generic: {
+              calendarDate: "2026-12-01",
+              vo2MaxPreciseValue: 54.1,
+              vo2MaxValue: 54,
+            },
           },
-        }),
+          {
+            generic: {
+              calendarDate: "2026-12-14",
+              vo2MaxPreciseValue: 54.6,
+              vo2MaxValue: 55,
+            },
+          },
+        ]),
         { status: 200 }
       );
     }
@@ -618,6 +627,10 @@ test("handles tools/call get_fitness_metrics with VO2 max and lactate threshold 
     assert.equal(payload.target_date, "2026-12-15");
     assert.equal(payload.vo2_max, 54.6);
     assert.equal(payload.vo2_max_updated_date, "2026-12-14");
+    assert.deepEqual(payload.vo2_max_trend, [
+      { date: "2026-12-01", vo2_max: 54.1 },
+      { date: "2026-12-14", vo2_max: 54.6 },
+    ]);
     assert.equal(payload.lactate_threshold_hr, 171);
     assert.equal(payload.lactate_threshold_pace, `4'20"/km`);
     assert.equal(payload.lactate_threshold_updated_date, "2026-12-10");

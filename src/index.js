@@ -56,14 +56,14 @@ const MCP_TOOLS = [
   {
     name: "get_fitness_metrics",
     description:
-      "Read-only query of Garmin fitness metrics: precise VO2 max, latest lactate threshold heart rate, lactate threshold pace (M'SS\"/km), and updated date.",
+      "Read-only query of Garmin fitness metrics: precise VO2 max with 30-day daily trend, latest lactate threshold heart rate, lactate threshold pace (M'SS\"/km), and updated date.",
     inputSchema: {
       type: "object",
       properties: {
         target_date: {
           type: "string",
           description:
-            "Target date in YYYY-MM-DD, or 'today' / 'yesterday' (defaults to today in configured timezone).",
+            "Target end date in YYYY-MM-DD, or 'today' / 'yesterday' (defaults to today in configured timezone).",
         },
       },
     },
@@ -617,6 +617,13 @@ function formatDateOnly(val) {
   return match ? match[0] : s;
 }
 
+/** Shift a YYYY-MM-DD date string by deltaDays using UTC calendar arithmetic. */
+function shiftDate(dateStr, deltaDays) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
 /**
  * Format a Garmin timestamp as local "YYYY-MM-DDTHH:mm".
  * Accepts epoch-ms "local" values (local wall clock encoded as UTC), epoch-ms GMT
@@ -834,23 +841,45 @@ async function getActivityRunningDynamics(activityIdInput, env) {
   ]);
 
   const errors = {};
-  for (const [label, result] of [
-    ["activity_detail", detailData],
-    ["activity_splits", splitsData],
-  ]) {
-    const msg = upstreamError(label, result);
-    if (msg) errors[label] = msg;
-  }
+  const detailErr = upstreamError("activity_detail", detailData);
+  if (detailErr) errors.activity_detail = detailErr;
 
   const ok = (r) => (r?.__upstreamError ? null : r);
   const detail = ok(detailData) || {};
   const summary = detail.summaryDTO || detail;
   const splits = ok(splitsData);
-  const rawLaps = Array.isArray(splits?.lapDTOs)
+
+  let rawLaps = Array.isArray(splits?.lapDTOs)
     ? splits.lapDTOs
     : Array.isArray(splits)
       ? splits
       : [];
+  let lapsSource = rawLaps.length ? "splits" : null;
+
+  if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
+    rawLaps = detail.splitSummaries;
+    lapsSource = "splitSummaries";
+  }
+
+  if (!rawLaps.length && splitsData?.__upstreamError) {
+    const detailsExtra = await fetchGarmin(
+      `/activity-service/activity/${encodedId}/details`,
+      env
+    );
+    const extraOk = ok(detailsExtra);
+    const extraLaps = Array.isArray(extraOk?.lapDTOs)
+      ? extraOk.lapDTOs
+      : Array.isArray(extraOk?.splitSummaries)
+        ? extraOk.splitSummaries
+        : [];
+    if (extraLaps.length) {
+      rawLaps = extraLaps;
+      lapsSource = "details";
+    } else {
+      const splitsErr = upstreamError("activity_splits", splitsData);
+      if (splitsErr) errors.activity_splits = splitsErr;
+    }
+  }
 
   const result = {
     activity_id: pick(detail.activityId, Number(activityId) || activityId),
@@ -915,16 +944,21 @@ async function getActivityRunningDynamics(activityIdInput, env) {
       ),
       1
     ),
-    laps: rawLaps.map((lap, idx) => ({
-      lap_index: pick(lap.lapIndex, idx + 1),
-      distance_m: roundNum(lap.distance, 1),
-      duration_s: roundNum(lap.duration, 1),
-      avg_speed_mps: roundNum(lap.averageSpeed, 3),
-      avg_hr: roundNum(lap.averageHR, 1),
-      avg_cadence_spm: toDoubleFootCadence(
-        pick(lap.averageRunCadence, lap.averageRunningCadenceInStepsPerMinute)
-      ),
-    })),
+    laps_source: lapsSource,
+    laps: rawLaps.map((lap, idx) => {
+      const entry = {
+        lap_index: pick(lap.lapIndex, idx + 1),
+        distance_m: roundNum(lap.distance, 1),
+        duration_s: roundNum(lap.duration, 1),
+        avg_speed_mps: roundNum(lap.averageSpeed, 3),
+        avg_hr: roundNum(lap.averageHR, 1),
+        avg_cadence_spm: toDoubleFootCadence(
+          pick(lap.averageRunCadence, lap.averageRunningCadenceInStepsPerMinute)
+        ),
+      };
+      if (lap.splitType) entry.split_type = lap.splitType;
+      return entry;
+    }),
   };
 
   if (Object.keys(errors).length) result.errors = errors;
@@ -932,73 +966,122 @@ async function getActivityRunningDynamics(activityIdInput, env) {
 }
 
 /**
- * Fetch precise VO2 max and latest lactate threshold metrics.
+ * Fetch precise VO2 max (30-day daily trend) and latest lactate threshold metrics.
  */
 async function getFitnessMetrics(targetDateInput, env) {
-  const dateStr = resolveDate(targetDateInput, env.TIMEZONE || "Asia/Taipei");
+  const endDate = resolveDate(targetDateInput, env.TIMEZONE || "Asia/Taipei");
+  const startDate = shiftDate(endDate, -29);
 
   const [maxMetData, ltData] = await Promise.all([
-    fetchGarmin(`/metrics-service/metrics/maxmet/latest/${dateStr}`, env),
+    fetchGarmin(`/metrics-service/metrics/maxmet/daily/${startDate}/${endDate}`, env),
     fetchGarmin("/biometric-service/biometric/latestLactateThreshold", env),
   ]);
 
   const errors = {};
-  for (const [label, result] of [
-    ["vo2_max", maxMetData],
-    ["lactate_threshold", ltData],
-  ]) {
-    const msg = upstreamError(label, result);
-    if (msg) errors[label] = msg;
-  }
+  const vo2Err = upstreamError("vo2_max", maxMetData);
+  if (vo2Err) errors.vo2_max = vo2Err;
 
   const ok = (r) => (r?.__upstreamError ? null : r);
   const maxMetRaw = ok(maxMetData);
-  const maxMetEntry = Array.isArray(maxMetRaw) ? maxMetRaw[0] : maxMetRaw;
-  const generic = maxMetEntry?.generic || maxMetEntry || {};
+  const maxMetList = Array.isArray(maxMetRaw)
+    ? maxMetRaw
+    : maxMetRaw && typeof maxMetRaw === "object"
+      ? [maxMetRaw]
+      : [];
+
+  const vo2MaxTrend = maxMetList
+    .map((entry) => {
+      const g = entry?.generic || entry || {};
+      const val = roundNum(pick(g.vo2MaxPreciseValue, g.vo2MaxValue), 1);
+      const date = formatDateOnly(pick(g.calendarDate, entry?.calendarDate));
+      return val !== null ? { date, vo2_max: val } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+
+  const latestVo2 = vo2MaxTrend.length ? vo2MaxTrend[vo2MaxTrend.length - 1] : null;
+
+  let ltHr = null;
+  let ltSpeed = null;
+  let ltUpdatedDate = null;
 
   const ltRaw = ok(ltData);
-  const ltEntries = Array.isArray(ltRaw)
-    ? ltRaw
-    : ltRaw && typeof ltRaw === "object"
-      ? [ltRaw]
-      : [];
-  const runningLt =
-    ltEntries.find((e) => String(e?.sport || "").toUpperCase() === "RUNNING") ||
-    ltEntries[0] ||
-    {};
+  if (ltRaw) {
+    const ltEntries = Array.isArray(ltRaw)
+      ? ltRaw
+      : typeof ltRaw === "object"
+        ? [ltRaw]
+        : [];
+    const runningLt =
+      ltEntries.find((e) => String(e?.sport || "").toUpperCase() === "RUNNING") ||
+      ltEntries[0] ||
+      {};
 
-  const ltHr = pick(
-    runningLt.heartRate,
-    runningLt.lactateThresholdHeartRate,
-    ...ltEntries.map((e) => pick(e?.heartRate, e?.lactateThresholdHeartRate))
-  );
-  const ltSpeed = pick(
-    runningLt.speed,
-    runningLt.lactateThresholdSpeed,
-    ...ltEntries.map((e) => pick(e?.speed, e?.lactateThresholdSpeed))
-  );
-  const ltUpdatedDate = formatDateOnly(
-    pick(
-      runningLt.date,
-      runningLt.calendarDate,
-      runningLt.timestamp,
-      ...ltEntries.map((e) => pick(e?.date, e?.calendarDate, e?.timestamp))
-    )
-  );
-  const vo2MaxDate = formatDateOnly(
-    pick(generic.calendarDate, maxMetEntry?.calendarDate)
-  );
+    ltHr = pick(
+      runningLt.heartRate,
+      runningLt.lactateThresholdHeartRate,
+      ...ltEntries.map((e) => pick(e?.heartRate, e?.lactateThresholdHeartRate))
+    );
+    ltSpeed = pick(
+      runningLt.speed,
+      runningLt.lactateThresholdSpeed,
+      ...ltEntries.map((e) => pick(e?.speed, e?.lactateThresholdSpeed))
+    );
+    ltUpdatedDate = formatDateOnly(
+      pick(
+        runningLt.calendarDate,
+        runningLt.date,
+        runningLt.timestamp,
+        ...ltEntries.map((e) => pick(e?.calendarDate, e?.date, e?.timestamp))
+      )
+    );
+  } else if (ltData?.__upstreamError) {
+    // Fallback to biometric-service range endpoints if latestLactateThreshold returns 404
+    const ltStart = shiftDate(endDate, -89);
+    const [ltHrRange, ltSpeedRange] = await Promise.all([
+      fetchGarmin(
+        `/biometric-service/stats/lactateThresholdHeartRate/range/${ltStart}/${endDate}`,
+        env
+      ),
+      fetchGarmin(
+        `/biometric-service/stats/lactateThresholdSpeed/range/${ltStart}/${endDate}`,
+        env
+      ),
+    ]);
+    const latestFromRange = (raw) => {
+      const arr = Array.isArray(ok(raw)) ? ok(raw) : [];
+      const valid = arr.filter((x) => typeof pick(x?.value, x?.heartRate, x?.speed) === "number");
+      return valid.length ? valid[valid.length - 1] : null;
+    };
+    const hrItem = latestFromRange(ltHrRange);
+    const speedItem = latestFromRange(ltSpeedRange);
+    ltHr = pick(hrItem?.value, hrItem?.heartRate);
+    ltSpeed = pick(speedItem?.value, speedItem?.speed);
+    ltUpdatedDate = formatDateOnly(
+      pick(
+        hrItem?.calendarDate,
+        hrItem?.date,
+        speedItem?.calendarDate,
+        speedItem?.date
+      )
+    );
+    if (ltHr === null && ltSpeed === null) {
+      const ltErr = upstreamError("lactate_threshold", ltData);
+      if (ltErr) errors.lactate_threshold = ltErr;
+    }
+  }
 
   const result = {
-    target_date: dateStr,
-    vo2_max: roundNum(pick(generic.vo2MaxPreciseValue, generic.vo2MaxValue), 1),
-    vo2_max_updated_date: vo2MaxDate,
+    target_date: endDate,
+    vo2_max: latestVo2 ? latestVo2.vo2_max : null,
+    vo2_max_updated_date: latestVo2 ? latestVo2.date : null,
+    vo2_max_trend: vo2MaxTrend,
     lactate_threshold_hr: roundNum(ltHr, 0),
     lactate_threshold_pace: formatPacePerKm(ltSpeed, {
       allowDecimeterScale: true,
     }),
     lactate_threshold_updated_date: ltUpdatedDate,
-    updated_date: pick(ltUpdatedDate, vo2MaxDate),
+    updated_date: pick(ltUpdatedDate, latestVo2?.date),
   };
 
   if (Object.keys(errors).length) result.errors = errors;
