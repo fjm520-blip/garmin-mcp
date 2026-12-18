@@ -570,6 +570,250 @@ async function fetchGarmin(path, env) {
 }
 
 /**
+ * Fetch a binary Garmin Personal API endpoint (e.g. .FIT ZIP download) with automatic single retry on 401.
+ */
+async function fetchGarminBinary(path, env) {
+  const doFetch = async (token) =>
+    fetch(`${GARMIN_BASE_URL}${path}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "*/*",
+      },
+    });
+
+  let token = await getGarminToken(env, false);
+  let resp = await doFetch(token);
+
+  if (resp.status === 401) {
+    token = await getGarminToken(env, true);
+    resp = await doFetch(token);
+  }
+
+  if (!resp.ok) {
+    let detail = "";
+    try {
+      detail = (await resp.text()).slice(0, 300);
+    } catch {
+      // ignore body read failures
+    }
+    return { __upstreamError: true, status: resp.status, detail };
+  }
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+const SWIM_STROKE_NAMES = {
+  0: "freestyle",
+  1: "backstroke",
+  2: "breaststroke",
+  3: "butterfly",
+  4: "drill",
+  5: "mixed",
+  6: "im",
+};
+
+/**
+ * Extract the .fit file bytes from a Garmin activity ZIP archive (or return raw .fit bytes as-is).
+ * Uses Web Streams DecompressionStream("deflate-raw") supported natively in Cloudflare Workers.
+ */
+async function extractFitFromZip(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 14) return null;
+  if (
+    bytes[8] === 0x2e &&
+    bytes[9] === 0x46 &&
+    bytes[10] === 0x49 &&
+    bytes[11] === 0x54
+  ) {
+    return bytes;
+  }
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  const minPos = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minPos; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd === -1) return null;
+
+  const cdCount = dv.getUint16(eocd + 10, true);
+  let offset = dv.getUint32(eocd + 16, true);
+  const decoder = new TextDecoder();
+
+  for (let i = 0; i < cdCount && offset + 46 <= bytes.length; i++) {
+    if (dv.getUint32(offset, true) !== 0x02014b50) break;
+    const method = dv.getUint16(offset + 10, true);
+    const compSize = dv.getUint32(offset + 20, true);
+    const nameLen = dv.getUint16(offset + 28, true);
+    const extraLen = dv.getUint16(offset + 30, true);
+    const commentLen = dv.getUint16(offset + 32, true);
+    const localOffset = dv.getUint32(offset + 42, true);
+    const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLen));
+
+    if (name.toLowerCase().endsWith(".fit")) {
+      if (localOffset + 30 > bytes.length || dv.getUint32(localOffset, true) !== 0x04034b50) {
+        return null;
+      }
+      const lNameLen = dv.getUint16(localOffset + 26, true);
+      const lExtraLen = dv.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+      const compData = bytes.subarray(dataStart, dataStart + compSize);
+
+      if (method === 0) return compData;
+      if (method === 8) {
+        const ds = new DecompressionStream("deflate-raw");
+        const writer = ds.writable.getWriter();
+        writer.write(compData);
+        writer.close();
+        const out = await new Response(ds.readable).arrayBuffer();
+        return new Uint8Array(out);
+      }
+      return null;
+    }
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return null;
+}
+
+/**
+ * Decode a single scalar FIT field value, returning null for FIT invalid sentinels.
+ */
+function readFitFieldValue(dv, pos, size, baseType, le) {
+  const t = baseType & 0x1f;
+  if (size === 1) {
+    if (t === 1) {
+      const v = dv.getInt8(pos);
+      return v === 0x7f ? null : v;
+    }
+    const v = dv.getUint8(pos);
+    return v === 0xff ? null : v;
+  }
+  if (size === 2) {
+    if (t === 3) {
+      const v = dv.getInt16(pos, le);
+      return v === 0x7fff ? null : v;
+    }
+    const v = dv.getUint16(pos, le);
+    return v === 0xffff ? null : v;
+  }
+  if (size === 4) {
+    if (t === 5) {
+      const v = dv.getInt32(pos, le);
+      return v === 0x7fffffff ? null : v;
+    }
+    if (t === 8) {
+      const v = dv.getFloat32(pos, le);
+      return Number.isFinite(v) ? v : null;
+    }
+    const v = dv.getUint32(pos, le);
+    return v === 0xffffffff ? null : v;
+  }
+  return null;
+}
+
+/**
+ * Parse FIT binary bytes for Lap (global msg 19) and Length (global msg 101) records.
+ */
+function parseFitSplits(fitBytes) {
+  if (!(fitBytes instanceof Uint8Array) || fitBytes.length < 14) {
+    return { laps: [], lengths: [] };
+  }
+  const headerSize = fitBytes[0];
+  if (
+    headerSize < 12 ||
+    fitBytes[8] !== 0x2e ||
+    fitBytes[9] !== 0x46 ||
+    fitBytes[10] !== 0x49 ||
+    fitBytes[11] !== 0x54
+  ) {
+    return { laps: [], lengths: [] };
+  }
+
+  const dv = new DataView(fitBytes.buffer, fitBytes.byteOffset, fitBytes.byteLength);
+  const dataSize = dv.getUint32(4, true);
+  const end = Math.min(fitBytes.length, headerSize + dataSize);
+  let pos = headerSize;
+
+  const defs = Object.create(null);
+  const laps = [];
+  const lengths = [];
+
+  while (pos < end) {
+    const hdr = fitBytes[pos++];
+    const isCompressed = Boolean(hdr & 0x80);
+    const isDef = !isCompressed && Boolean(hdr & 0x40);
+    const hasDev = !isCompressed && Boolean(hdr & 0x20);
+    const localType = isCompressed ? (hdr >> 5) & 0x03 : hdr & 0x0f;
+
+    if (isDef) {
+      if (pos + 5 > end) break;
+      pos += 1;
+      const arch = fitBytes[pos++];
+      const le = arch === 0;
+      const globalMsgNum = dv.getUint16(pos, le);
+      pos += 2;
+      const numFields = fitBytes[pos++];
+      if (pos + numFields * 3 > end) break;
+      const fields = [];
+      let totalBytes = 0;
+      for (let i = 0; i < numFields; i++) {
+        const num = fitBytes[pos++];
+        const size = fitBytes[pos++];
+        const baseType = fitBytes[pos++];
+        fields.push({ num, size, baseType });
+        totalBytes += size;
+      }
+      if (hasDev) {
+        if (pos >= end) break;
+        const numDev = fitBytes[pos++];
+        if (pos + numDev * 3 > end) break;
+        for (let i = 0; i < numDev; i++) {
+          pos += 1;
+          totalBytes += fitBytes[pos++];
+          pos += 1;
+        }
+      }
+      defs[localType] = { globalMsgNum, le, fields, totalBytes };
+    } else {
+      const def = defs[localType];
+      if (!def || pos + def.totalBytes > end) break;
+      const msgStart = pos;
+
+      if (def.globalMsgNum === 19 || def.globalMsgNum === 101) {
+        const rec = Object.create(null);
+        let fpos = msgStart;
+        for (const f of def.fields) {
+          const val = readFitFieldValue(dv, fpos, f.size, f.baseType, def.le);
+          if (val !== null) rec[f.num] = val;
+          fpos += f.size;
+        }
+        if (def.globalMsgNum === 19) laps.push(rec);
+        else lengths.push(rec);
+      }
+      pos = msgStart + def.totalBytes;
+    }
+  }
+
+  return { laps, lengths };
+}
+
+/**
+ * Download and parse a Garmin activity's .FIT file to extract lap and length records.
+ */
+async function fetchFitActivitySplits(encodedId, env) {
+  const bin = await fetchGarminBinary(`/download-service/files/activity/${encodedId}`, env);
+  if (bin?.__upstreamError) return { error: upstreamError("activity_fit", bin), laps: [], lengths: [] };
+  try {
+    const fitBytes = await extractFitFromZip(bin);
+    if (!fitBytes) return { error: "Failed to extract .FIT from activity archive", laps: [], lengths: [] };
+    return parseFitSplits(fitBytes);
+  } catch (err) {
+    return { error: `FIT parse error: ${err.message}`, laps: [], lengths: [] };
+  }
+}
+
+/**
  * Collect an upstream error message (or null) from a fetchGarmin() result.
  */
 function upstreamError(label, result) {
@@ -890,6 +1134,19 @@ async function getActivityRunningDynamics(activityIdInput, env) {
   const ok = (r) => (r?.__upstreamError ? null : r);
   const detail = ok(detailData) || {};
   const summary = detail.summaryDTO || detail;
+  const activityType = pick(
+    detail.activityTypeDTO?.typeKey,
+    detail.activityType?.typeKey
+  );
+  if (activityType && !String(activityType).toLowerCase().includes("running")) {
+    return {
+      error: `Activity ${activityId} is of type '${activityType}', not a running activity. Use get_activity_swimming_metrics for swimming activities.`,
+      activity_id: pick(detail.activityId, Number(activityId) || activityId),
+      activity_name: pick(detail.activityName, summary.activityName),
+      activity_type: activityType,
+    };
+  }
+
   const splits = ok(splitsData);
 
   let rawLaps = Array.isArray(splits?.lapDTOs)
@@ -905,22 +1162,21 @@ async function getActivityRunningDynamics(activityIdInput, env) {
   }
 
   if (!rawLaps.length && splitsData?.__upstreamError) {
-    const detailsExtra = await fetchGarmin(
-      `/activity-service/activity/${encodedId}/details`,
-      env
-    );
-    const extraOk = ok(detailsExtra);
-    const extraLaps = Array.isArray(extraOk?.lapDTOs)
-      ? extraOk.lapDTOs
-      : Array.isArray(extraOk?.splitSummaries)
-        ? extraOk.splitSummaries
-        : [];
-    if (extraLaps.length) {
-      rawLaps = extraLaps;
-      lapsSource = "details";
+    const fit = await fetchFitActivitySplits(encodedId, env);
+    if (fit.laps.length) {
+      rawLaps = fit.laps.map((r, idx) => ({
+        lapIndex: idx + 1,
+        distance: r[9] !== undefined ? r[9] / 100 : null,
+        duration: r[8] !== undefined ? r[8] / 1000 : r[7] !== undefined ? r[7] / 1000 : null,
+        averageSpeed: r[110] !== undefined ? r[110] / 1000 : r[13] !== undefined ? r[13] / 1000 : null,
+        averageHR: r[15] ?? null,
+        averageRunCadence: r[17] ?? null,
+      }));
+      lapsSource = "fit";
     } else {
       const splitsErr = upstreamError("activity_splits", splitsData);
       if (splitsErr) errors.activity_splits = splitsErr;
+      if (fit.error) errors.activity_fit = fit.error;
     }
   }
 
@@ -1066,6 +1322,20 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
   const ok = (r) => (r?.__upstreamError ? null : r);
   const detail = ok(detailData) || {};
   const summary = detail.summaryDTO || detail;
+  const activityType = pick(
+    detail.activityTypeDTO?.typeKey,
+    detail.activityType?.typeKey,
+    listItem?.activityType?.typeKey
+  );
+  if (activityType && !String(activityType).toLowerCase().includes("swim")) {
+    return {
+      error: `Activity ${activityId} is of type '${activityType}', not a swimming activity. Use get_activity_running_dynamics for running activities.`,
+      activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
+      activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
+      activity_type: activityType,
+    };
+  }
+
   const splits = ok(splitsData);
 
   let rawLaps = Array.isArray(splits?.lapDTOs)
@@ -1074,10 +1344,67 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
       ? splits
       : [];
   let lapsSource = rawLaps.length ? "splits" : null;
+  let fitLengths = [];
 
   if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
     rawLaps = detail.splitSummaries;
     lapsSource = "splitSummaries";
+  }
+
+  if (!rawLaps.length) {
+    const fit = await fetchFitActivitySplits(encodedId, env);
+    if (fit.laps.length || fit.lengths.length) {
+      lapsSource = "fit";
+      rawLaps = fit.laps.map((r, idx) => {
+        const dist = r[9] !== undefined ? r[9] / 100 : null;
+        const dur = r[8] !== undefined ? r[8] / 1000 : r[7] !== undefined ? r[7] / 1000 : null;
+        const spd =
+          r[110] !== undefined
+            ? r[110] / 1000
+            : r[13] !== undefined
+              ? r[13] / 1000
+              : dist && dur
+                ? dist / dur
+                : null;
+        const numLengths = r[32] ?? null;
+        const totalLapStrokes = r[10] ?? null;
+        return {
+          lapIndex: idx + 1,
+          distance: dist,
+          duration: dur,
+          averageSpeed: spd,
+          averageHR: r[15] ?? null,
+          averageStrokes:
+            totalLapStrokes !== null && numLengths > 0
+              ? totalLapStrokes / numLengths
+              : null,
+          averageSwimCadence: r[17] ?? null,
+          swimStroke: r[38] !== undefined ? SWIM_STROKE_NAMES[r[38]] ?? null : null,
+          activeLengths: numLengths,
+        };
+      });
+      fitLengths = fit.lengths.map((r, idx) => {
+        const dur = r[4] !== undefined ? r[4] / 1000 : r[3] !== undefined ? r[3] / 1000 : null;
+        const strokes = r[5] ?? null;
+        const spd = r[6] !== undefined ? r[6] / 1000 : null;
+        const isActive = r[12] === undefined ? true : r[12] === 1;
+        return {
+          length_index: idx + 1,
+          type: isActive ? "active" : "rest",
+          duration_s: roundNum(dur, 1),
+          strokes: strokes !== null ? roundNum(strokes, 0) : null,
+          avg_pace_per_100m: isActive ? formatPacePer100m(spd) : null,
+          swolf:
+            isActive && typeof dur === "number" && typeof strokes === "number"
+              ? Math.round(dur + strokes)
+              : null,
+          avg_swim_cadence_spm: r[9] !== undefined ? roundNum(r[9], 1) : null,
+          swim_stroke: r[7] !== undefined ? SWIM_STROKE_NAMES[r[7]] ?? null : null,
+        };
+      });
+    } else if (fit.error) {
+      errors.activity_fit = fit.error;
+    }
   }
 
   const distanceM = pick(summary.distance, detail.distance, listItem?.distance);
@@ -1214,21 +1541,29 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
       listItem?.trainingEffectLabel
     ),
     laps_source: lapsSource,
-    laps: rawLaps.map((lap, idx) => ({
-      lap_index: pick(lap.lapIndex, idx + 1),
-      distance_m: roundNum(lap.distance, 1),
-      duration_s: roundNum(lap.duration, 1),
-      avg_pace_per_100m: formatPacePer100m(lap.averageSpeed),
-      avg_hr: roundNum(lap.averageHR, 1),
-      avg_swolf: roundNum(pick(lap.averageSWOLF, lap.averageSwolf), 1),
-      avg_strokes_per_length: roundNum(pick(lap.averageStrokes, lap.avgStrokes), 1),
-      avg_swim_cadence_spm: roundNum(
-        pick(lap.averageSwimCadence, lap.averageSwimCadenceInStrokesPerMinute),
-        1
-      ),
-    })),
+    laps: rawLaps.map((lap, idx) => {
+      const entry = {
+        lap_index: pick(lap.lapIndex, idx + 1),
+        distance_m: roundNum(lap.distance, 1),
+        duration_s: roundNum(lap.duration, 1),
+        avg_pace_per_100m: formatPacePer100m(lap.averageSpeed),
+        avg_hr: roundNum(lap.averageHR, 1),
+        avg_swolf: roundNum(pick(lap.averageSWOLF, lap.averageSwolf), 1),
+        avg_strokes_per_length: roundNum(pick(lap.averageStrokes, lap.avgStrokes), 1),
+        avg_swim_cadence_spm: roundNum(
+          pick(lap.averageSwimCadence, lap.averageSwimCadenceInStrokesPerMinute),
+          1
+        ),
+      };
+      if (lap.activeLengths !== undefined && lap.activeLengths !== null) {
+        entry.active_lengths = lap.activeLengths;
+      }
+      if (lap.swimStroke) entry.swim_stroke = lap.swimStroke;
+      return entry;
+    }),
   };
 
+  if (fitLengths.length) result.lengths = fitLengths;
   if (Object.keys(fastestSplits).length) result.fastest_splits = fastestSplits;
   if (Object.keys(errors).length) result.errors = errors;
   return result;

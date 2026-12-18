@@ -739,6 +739,42 @@ test("handles tools/call get_activity_swimming_metrics (auto latest swim)", asyn
     assert.equal(payload.fastest_splits["100m"], "2:05");
     assert.equal(payload.fastest_splits["400m"], "8:32");
     assert.equal(payload.fastest_splits["1500m"], "33:09");
+
+    // Passing a running activity ID should return a clear type error
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/personal-api-key/token")) {
+        return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+      }
+      if (u.endsWith("/activity-service/activity/999")) {
+        return new Response(
+          JSON.stringify({
+            activityId: 999,
+            activityName: "Morning Run",
+            activityTypeDTO: { typeKey: "running" },
+            summaryDTO: { averageSpeed: 3.5 },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+    const badReq = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "tools/call",
+          params: { name: "get_activity_swimming_metrics", arguments: { activity_id: "999" } },
+        }),
+      }
+    );
+    const badRes = await worker.fetch(badReq, TEST_ENV);
+    const badPayload = JSON.parse((await badRes.json()).result.content[0].text);
+    assert.match(badPayload.error, /not a swimming activity/);
   } finally {
     globalThis.fetch = originalFetch;
   }
