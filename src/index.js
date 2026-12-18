@@ -329,6 +329,7 @@ function protectedResourceMetadata(origin) {
     resource: `${origin}/mcp`,
     authorization_servers: [origin],
     bearer_methods_supported: ["header"],
+    scopes_supported: ["garmin:read"],
   });
 }
 
@@ -338,6 +339,7 @@ function authorizationServerMetadata(origin) {
     authorization_endpoint: `${origin}/authorize`,
     token_endpoint: `${origin}/token`,
     registration_endpoint: `${origin}/register`,
+    scopes_supported: ["garmin:read"],
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
@@ -394,6 +396,7 @@ button{width:100%;padding:12px;font-size:1rem;border:0;border-radius:8px;backgro
 </style></head><body>
 <h1>🔐 授權存取 Garmin 資料<br><small>Authorize access to your Garmin data</small></h1>
 <p>應用程式 / Client：<strong>${escapeHtml(clientName || params.client_id?.slice(0, 20) || "unknown")}</strong></p>
+<p>權限範圍 / Scope：<code>${escapeHtml(params.scope || "garmin:read")}</code>（唯讀 / Read-only）</p>
 <p>授權後將導回 / Redirect to：<br><code>${escapeHtml(params.redirect_uri)}</code></p>
 ${error ? `<div class="err">${escapeHtml(error)}</div>` : ""}
 <form method="POST" action="/authorize">
@@ -451,7 +454,7 @@ async function handleAuthorize(request, env) {
       redirect_uri: params.redirect_uri,
       code_challenge: params.code_challenge,
       code_challenge_method: "S256",
-      scope: params.scope || "",
+      scope: params.scope || "garmin:read",
       exp: nowS() + CODE_TTL_S,
     },
     env.MCP_ACCESS_TOKEN
@@ -466,17 +469,18 @@ async function handleAuthorize(request, env) {
 }
 
 async function issueTokens(env, clientId, scope) {
+  const effectiveScope = scope || "garmin:read";
   const t = nowS();
   const [access, refresh] = await Promise.all([
-    signToken({ typ: "access", client_id: clientId, scope, exp: t + ACCESS_TTL_S }, env.MCP_ACCESS_TOKEN),
-    signToken({ typ: "refresh", client_id: clientId, scope, exp: t + REFRESH_TTL_S }, env.MCP_ACCESS_TOKEN),
+    signToken({ typ: "access", client_id: clientId, scope: effectiveScope, exp: t + ACCESS_TTL_S }, env.MCP_ACCESS_TOKEN),
+    signToken({ typ: "refresh", client_id: clientId, scope: effectiveScope, exp: t + REFRESH_TTL_S }, env.MCP_ACCESS_TOKEN),
   ]);
   return oauthJson({
     access_token: access,
     token_type: "Bearer",
     expires_in: ACCESS_TTL_S,
     refresh_token: refresh,
-    scope,
+    scope: effectiveScope,
   });
 }
 
@@ -981,6 +985,68 @@ function shiftDate(dateStr, deltaDays) {
 }
 
 /**
+ * Build a standardized data_quality summary from Garmin metadataDTO.sensors and parsed fields.
+ */
+function buildDataQuality(detail, { sport, avgHr, avgPower = null, lapsCount = 0, extraMissing = [], notes = [] } = {}) {
+  const rawSensors = Array.isArray(detail?.metadataDTO?.sensors)
+    ? detail.metadataDTO.sensors
+    : [];
+
+  const sensorLabel = (s) => {
+    const dev = s.antplusDeviceType || s.bleDeviceType || s.deviceType || "SENSOR";
+    const parts = [s.manufacturer, s.sourceType].filter(Boolean);
+    const extra = [];
+    if (typeof s.batteryLevel === "number") extra.push(`battery: ${s.batteryLevel}%`);
+    else if (s.batteryStatus) extra.push(`battery: ${s.batteryStatus}`);
+    const meta = [...parts, ...extra].join(", ");
+    return meta ? `${dev} (${meta})` : dev;
+  };
+
+  const hrSensor = rawSensors.find((s) =>
+    String(s.antplusDeviceType || s.bleDeviceType || "").toUpperCase().includes("HEART_RATE")
+  );
+  const powerSensor = rawSensors.find((s) =>
+    String(s.antplusDeviceType || s.bleDeviceType || "").toUpperCase().includes("POWER")
+  );
+
+  const hrSource = hrSensor
+    ? `external_sensor (${[hrSensor.manufacturer, hrSensor.sourceType].filter(Boolean).join(" ") || "ANT+/BLE"})`
+    : avgHr !== null && avgHr !== undefined
+      ? "wrist_optical"
+      : "missing";
+
+  const dq = {
+    hr_source: hrSource,
+  };
+
+  if (sport === "cycling" || sport === "running") {
+    dq.power_source = powerSensor
+      ? `power_meter (${[powerSensor.manufacturer, powerSensor.sourceType].filter(Boolean).join(" ") || "ANT+/BLE"})`
+      : avgPower !== null && avgPower !== undefined
+        ? "watch_or_estimated"
+        : "missing";
+  }
+
+  dq.sensors = rawSensors.map(sensorLabel);
+
+  const missing = [...extraMissing];
+  if (avgHr === null || avgHr === undefined) missing.push("heart_rate");
+  if (sport === "cycling" && (avgPower === null || avgPower === undefined)) missing.push("power");
+  if (!lapsCount) missing.push("laps");
+  dq.missing_fields = [...new Set(missing)];
+
+  const allNotes = [...notes];
+  for (const s of rawSensors) {
+    if (String(s.batteryStatus || "").toUpperCase() === "LOW") {
+      const dev = s.antplusDeviceType || s.bleDeviceType || "sensor";
+      allNotes.push(`${dev} (${s.manufacturer || s.sourceType || "external"}) battery is LOW`);
+    }
+  }
+  if (allNotes.length) dq.notes = allNotes;
+  return dq;
+}
+
+/**
  * Format a Garmin timestamp as local "YYYY-MM-DDTHH:mm".
  * Accepts epoch-ms "local" values (local wall clock encoded as UTC), epoch-ms GMT
  * values (converted into timeZone), or ISO-like strings (passed through, trimmed).
@@ -1353,6 +1419,17 @@ async function getActivityRunningDynamics(activityIdInput, env) {
     }),
   };
 
+  const runMissing = [];
+  if (result.avg_ground_contact_time_ms === null) runMissing.push("ground_contact_time");
+  if (result.avg_vertical_oscillation_cm === null) runMissing.push("vertical_oscillation");
+  result.data_quality = buildDataQuality(detail, {
+    sport: "running",
+    avgHr: result.avg_hr,
+    avgPower: pick(summary.averagePower, detail.avgPower),
+    lapsCount: result.laps.length,
+    extraMissing: runMissing,
+  });
+
   if (Object.keys(errors).length) result.errors = errors;
   return result;
 }
@@ -1664,6 +1741,22 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
   if (fitLengths.length) {
     result.lengths = fitLengths.map(({ _raw_duration_s, ...rest }) => rest);
   }
+  const swimMissing = [];
+  const swimNotes = [];
+  const hasAnyStroke =
+    result.laps.some((l) => l.swim_stroke) ||
+    (result.lengths || []).some((l) => l.swim_stroke);
+  if (!hasAnyStroke && (result.laps.length || (result.lengths || []).length)) {
+    swimMissing.push("swim_stroke");
+    swimNotes.push("swim_stroke not recorded by watch (FIT invalid 0xFF)");
+  }
+  result.data_quality = buildDataQuality(detail, {
+    sport: "swimming",
+    avgHr: result.avg_hr,
+    lapsCount: result.laps.length,
+    extraMissing: swimMissing,
+    notes: swimNotes,
+  });
   if (Object.keys(fastestSplits).length) result.fastest_splits = fastestSplits;
   if (Object.keys(errors).length) result.errors = errors;
   return result;
@@ -2021,6 +2114,12 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
   };
 
   if (Object.keys(powerCurve).length) result.power_curve_w = powerCurve;
+  result.data_quality = buildDataQuality(detail, {
+    sport: "cycling",
+    avgHr: result.avg_hr,
+    avgPower: result.avg_power_w,
+    lapsCount: result.laps.length,
+  });
   if (Object.keys(errors).length) result.errors = errors;
   return result;
 }
