@@ -1857,7 +1857,16 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
       0
     ),
     max_20min_power_w: roundNum(
-      pick(summary.max20MinPower, detail.max20MinPower, listItem?.max20MinPower),
+      pick(
+        summary.maxPowerTwentyMinutes,
+        summary.max20MinPower,
+        detail.max20MinPower,
+        listItem?.max20MinPower
+      ),
+      0
+    ),
+    ftp_w: roundNum(
+      pick(summary.functionalThresholdPower, detail.functionalThresholdPower),
       0
     ),
     variability_index: vi,
