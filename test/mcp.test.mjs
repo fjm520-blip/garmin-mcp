@@ -881,3 +881,69 @@ test("handles tools/call get_activity_cycling_metrics and rejects non-cycling", 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("get_garmin_activities forwards start_date, end_date, activity_type, search, offset", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = "";
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("/activitylist-service/activities/search/activities")) {
+      capturedUrl = u;
+      return new Response(
+        JSON.stringify([
+          {
+            activityId: 24166520247,
+            activityName: "埔里鎮 騎乘",
+            activityType: { typeKey: "cycling" },
+            startTimeLocal: "2026-08-30 04:32:15",
+            duration: 20351.8,
+            distance: 53580.6,
+            calories: 2874,
+            averageHR: 144,
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 15,
+          method: "tools/call",
+          params: {
+            name: "get_garmin_activities",
+            arguments: {
+              start_date: "2026-08-30",
+              end_date: "2026-08-30",
+              activity_type: "cycling",
+              limit: 10,
+              offset: 0,
+            },
+          },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    assert.match(capturedUrl, /start=0/);
+    assert.match(capturedUrl, /limit=10/);
+    assert.match(capturedUrl, /startDate=2026-08-30/);
+    assert.match(capturedUrl, /endDate=2026-08-30/);
+    assert.match(capturedUrl, /activityType=cycling/);
+    const payload = JSON.parse((await res.json()).result.content[0].text);
+    assert.equal(payload[0].activity_id, 24166520247);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

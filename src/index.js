@@ -27,13 +27,37 @@ const MCP_TOOLS = [
   },
   {
     name: "get_garmin_activities",
-    description: "Read-only list of recent Garmin activities/workouts.",
+    description:
+      "Read-only search/list of Garmin activities/workouts. Supports filtering by date range (start_date, end_date), activity_type (running, cycling, swimming, etc.), keyword search, pagination offset, and limit.",
     inputSchema: {
       type: "object",
       properties: {
         limit: {
           type: "integer",
-          description: "Number of recent activities to fetch (1-20, default 5).",
+          description: "Number of activities to fetch (1-50, default 5).",
+        },
+        offset: {
+          type: "integer",
+          description: "Pagination offset (0-based, default 0).",
+        },
+        start_date: {
+          type: "string",
+          description:
+            "Filter activities starting on or after this local date (YYYY-MM-DD, or 'today' / 'yesterday').",
+        },
+        end_date: {
+          type: "string",
+          description:
+            "Filter activities starting on or before this local date (YYYY-MM-DD, or 'today' / 'yesterday').",
+        },
+        activity_type: {
+          type: "string",
+          description:
+            "Filter by Garmin activity type key, e.g. 'running', 'cycling', 'swimming', 'strength_training', 'hiking', 'walking'.",
+        },
+        search: {
+          type: "string",
+          description: "Optional keyword to match in activity name or description.",
         },
       },
     },
@@ -1100,12 +1124,36 @@ async function getGarminHealth(dateInput, env, { debug = false } = {}) {
 }
 
 /**
- * Fetch recent Garmin activities.
+ * Fetch/search Garmin activities with optional date range, type, keyword, and pagination.
  */
-async function getGarminActivities(limitInput, env) {
-  const limit = Math.min(Math.max(Number(limitInput) || 5, 1), 20);
+async function getGarminActivities(argsInput, env) {
+  const opts =
+    argsInput && typeof argsInput === "object"
+      ? argsInput
+      : { limit: argsInput };
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const limit = Math.min(Math.max(Number(opts.limit) || 5, 1), 50);
+  const offset = Math.max(Number(opts.offset) || 0, 0);
+
+  const params = new URLSearchParams({
+    start: String(offset),
+    limit: String(limit),
+  });
+  if (opts.start_date) {
+    params.set("startDate", resolveDate(String(opts.start_date), tz));
+  }
+  if (opts.end_date) {
+    params.set("endDate", resolveDate(String(opts.end_date), tz));
+  }
+  if (opts.activity_type && String(opts.activity_type).trim()) {
+    params.set("activityType", String(opts.activity_type).trim());
+  }
+  if (opts.search && String(opts.search).trim()) {
+    params.set("search", String(opts.search).trim());
+  }
+
   const raw = await fetchGarmin(
-    `/activitylist-service/activities/search/activities?start=0&limit=${limit}`,
+    `/activitylist-service/activities/search/activities?${params.toString()}`,
     env
   );
 
@@ -2138,7 +2186,7 @@ async function handleMcpPost(request, env) {
       if (toolName === "get_garmin_health") {
         data = await getGarminHealth(args.date, env);
       } else if (toolName === "get_garmin_activities") {
-        data = await getGarminActivities(args.limit, env);
+        data = await getGarminActivities(args, env);
       } else if (toolName === "get_activity_running_dynamics") {
         data = await getActivityRunningDynamics(args.activity_id, env);
       } else if (toolName === "get_activity_swimming_metrics") {
