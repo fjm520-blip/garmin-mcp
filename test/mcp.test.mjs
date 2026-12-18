@@ -50,6 +50,7 @@ test("handles MCP tools/list via ?token= query param", async () => {
     "get_garmin_health",
     "get_garmin_activities",
     "get_activity_running_dynamics",
+    "get_activity_swimming_metrics",
     "get_fitness_metrics",
   ]);
 });
@@ -322,7 +323,7 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     );
   res = await callList(tokens.access_token);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).result.tools.length, 4);
+  assert.equal((await res.json()).result.tools.length, 5);
 
   // refresh token must NOT work as access token
   assert.equal((await callList(tokens.refresh_token)).status, 401);
@@ -635,6 +636,109 @@ test("handles tools/call get_fitness_metrics with VO2 max and lactate threshold 
     assert.equal(payload.lactate_threshold_pace, `4'20"/km`);
     assert.equal(payload.lactate_threshold_updated_date, "2026-12-10");
     assert.equal(payload.updated_date, "2026-12-10");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handles tools/call get_activity_swimming_metrics (auto latest swim)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("activityType=swimming")) {
+      return new Response(
+        JSON.stringify([
+          {
+            activityId: 25430174717,
+            activityName: "泳池游泳",
+            activityType: { typeKey: "lap_swimming" },
+            fastestSplit_100: 124.69,
+            fastestSplit_400: 511.87,
+            fastestSplit_1500: 1989.36,
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith("/activity-service/activity/25430174717")) {
+      return new Response(
+        JSON.stringify({
+          activityId: 25430174717,
+          activityName: "泳池游泳",
+          activityTypeDTO: { typeKey: "lap_swimming" },
+          summaryDTO: {
+            startTimeLocal: "2026-12-18T10:42:19.0",
+            distance: 1500,
+            duration: 1989.357,
+            movingDuration: 1989.357,
+            elapsedDuration: 2077.033,
+            averageSpeed: 0.754,
+            maxSpeed: 0.911,
+            poolLength: 25,
+            numberOfActiveLengths: 60,
+            totalNumberOfStrokes: 761,
+            averageStrokes: 12.7,
+            averageSWOLF: 46,
+            averageStrokeDistance: 0,
+            averageSwimCadence: 23,
+            averageHR: 142,
+            maxHR: 173,
+            calories: 316,
+            trainingEffect: 3.1,
+            anaerobicTrainingEffect: 2.0,
+            activityTrainingLoad: 109.4,
+            trainingEffectLabel: "AEROBIC_BASE",
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith("/activity-service/activity/25430174717/splits")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "tools/call",
+          params: { name: "get_activity_swimming_metrics", arguments: {} },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    const payload = JSON.parse(rpc.result.content[0].text);
+    assert.equal(payload.activity_id, 25430174717);
+    assert.equal(payload.distance_m, 1500);
+    assert.equal(payload.pool_length_m, 25);
+    assert.equal(payload.active_lengths, 60);
+    assert.equal(payload.moving_duration, "33:09");
+    assert.equal(payload.avg_pace_per_100m, "2:13/100m");
+    assert.equal(payload.max_pace_per_100m, "1:50/100m");
+    assert.equal(payload.avg_swolf, 46);
+    assert.equal(payload.avg_strokes_per_length, 12.7);
+    assert.equal(payload.avg_stroke_distance_m, 1.97);
+    assert.equal(payload.avg_swim_cadence_spm, 23);
+    assert.equal(payload.avg_hr, 142);
+    assert.equal(payload.max_hr, 173);
+    assert.equal(payload.aerobic_te, 3.1);
+    assert.equal(payload.anaerobic_te, 2.0);
+    assert.equal(payload.exercise_load, 109.4);
+    assert.equal(payload.fastest_splits["100m"], "2:05");
+    assert.equal(payload.fastest_splits["400m"], "8:32");
+    assert.equal(payload.fastest_splits["1500m"], "33:09");
   } finally {
     globalThis.fetch = originalFetch;
   }
