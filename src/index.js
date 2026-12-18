@@ -1071,10 +1071,83 @@ function buildFitSegments(records, { segmentMeters = 5000, sport = "cycling" } =
       seg.avg_pace_sec_per_km = paceSecPerKm(avgSpeedMps);
       seg.avg_pace_per_km = formatPacePerKm(avgSpeedMps);
       seg.avg_cadence_spm = cadCnt ? toDoubleFootCadence(cadSum / cadCnt) : null;
+      if (pwrCnt) {
+        seg.avg_power_w = roundNum(pwrSum / pwrCnt, 0);
+        seg.normalized_power_w = computeNormalizedPower(pwrArr);
+      }
     }
     segments.push(seg);
   }
   return segments;
+}
+
+/**
+ * Compute Aerobic Decoupling (Pa:Hr %) and Efficiency Factor (m/min per bpm)
+ * from per-second FIT records by comparing first half vs second half EF.
+ */
+function computeAerobicDecoupling(records) {
+  if (!Array.isArray(records) || records.length < 60) {
+    return { aerobic_decoupling_pct: null, efficiency_factor: null };
+  }
+  const valid = records.filter(
+    (r) => typeof r.spd === "number" && r.spd > 0.5 && typeof r.hr === "number" && r.hr > 40
+  );
+  if (valid.length < 60) return { aerobic_decoupling_pct: null, efficiency_factor: null };
+
+  const mid = Math.floor(valid.length / 2);
+  const halfStats = (arr) => {
+    let sSum = 0, hSum = 0;
+    for (const r of arr) { sSum += r.spd; hSum += r.hr; }
+    const avgSpd = sSum / arr.length;
+    const avgHr = hSum / arr.length;
+    return { avgSpd, avgHr, ef: avgHr > 0 ? (avgSpd * 60) / avgHr : null };
+  };
+  const h1 = halfStats(valid.slice(0, mid));
+  const h2 = halfStats(valid.slice(mid));
+  const all = halfStats(valid);
+  const decoupling =
+    h1.ef && h2.ef ? roundNum(((h1.ef - h2.ef) / h1.ef) * 100, 1) : null;
+  return {
+    aerobic_decoupling_pct: decoupling,
+    efficiency_factor: all.ef ? roundNum(all.ef, 2) : null,
+  };
+}
+
+/**
+ * Compute fastest running splits (1km, 1mile, 5km, 10km) via O(N) two-pointer window over FIT records.
+ */
+function computeFastestRunSplits(records) {
+  const out = {};
+  if (!Array.isArray(records) || records.length < 10) return out;
+  const pts = records.filter((r) => typeof r.dist === "number" && typeof r.ts === "number");
+  if (pts.length < 10) return out;
+  const totalDist = pts[pts.length - 1].dist - pts[0].dist;
+
+  for (const [targetM, label] of [
+    [1000, "1km"],
+    [1609.34, "1mile"],
+    [5000, "5km"],
+    [10000, "10km"],
+  ]) {
+    if (totalDist < targetM) continue;
+    let bestS = Infinity;
+    let left = 0;
+    for (let right = 1; right < pts.length; right++) {
+      while (left < right && pts[right].dist - pts[left + 1].dist >= targetM) {
+        left++;
+      }
+      const spanM = pts[right].dist - pts[left].dist;
+      if (spanM >= targetM) {
+        const dt = pts[right].ts - pts[left].ts;
+        if (dt > 0) {
+          const scaled = dt * (targetM / spanM);
+          if (scaled < bestS) bestS = scaled;
+        }
+      }
+    }
+    if (Number.isFinite(bestS)) out[label] = formatDuration(bestS);
+  }
+  return out;
 }
 
 /** Downsample FIT records to ~maxPoints evenly spaced samples for detail='full'. */
@@ -1659,12 +1732,11 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
   let lapsSource = rawLaps.length ? "splits" : null;
   let fitSegments = [];
   let fitSeries = [];
+  let fitFastestSplits = {};
+  let decoupling = { aerobic_decoupling_pct: null, efficiency_factor: null };
 
-  if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
-    rawLaps = detail.splitSummaries;
-    lapsSource = "splitSummaries";
-  }
-
+  // Note: Garmin running detail.splitSummaries contains whole-run buckets (INTERVAL_ACTIVE / RWD_RUN),
+  // not per-km laps. Always prefer .FIT when /splits is unavailable so we get real per-km laps & segments.
   if (detailLevel !== "summary") {
     const needFit = !rawLaps.length || detailLevel === "full" || rawLaps.length <= 1;
     if (needFit) {
@@ -1677,6 +1749,7 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
           averageSpeed: r[110] !== undefined ? r[110] / 1000 : r[13] !== undefined ? r[13] / 1000 : null,
           averageHR: r[15] ?? null,
           averageRunCadence: r[17] ?? null,
+          averagePower: r[19] ?? null,
         }));
         lapsSource = "fit";
       } else if (!rawLaps.length && fit.error) {
@@ -1684,20 +1757,57 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
       }
       if (fit.records.length) {
         fitSegments = buildFitSegments(fit.records, { segmentMeters: 1000, sport: "running" });
+        fitFastestSplits = computeFastestRunSplits(fit.records);
+        decoupling = computeAerobicDecoupling(fit.records);
         if (detailLevel === "full") fitSeries = downsampleFitRecords(fit.records, 120);
       }
     }
   }
 
+  if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
+    rawLaps = detail.splitSummaries;
+    lapsSource = "splitSummaries";
+  }
+
+  const distanceM = pick(summary.distance, detail.distance);
+  const movingS = pick(summary.movingDuration, summary.duration, detail.movingDuration, detail.duration);
+  const elapsedS = pick(summary.elapsedDuration, summary.duration, detail.elapsedDuration);
   const avgSpeedMps = pick(summary.averageSpeed, detail.averageSpeed);
+  const gapSpeedMps = pick(summary.avgGradeAdjustedSpeed, detail.avgGradeAdjustedSpeed);
+  const avgHrVal = roundNum(pick(summary.averageHR, detail.averageHR), 1);
+  const efFallback =
+    typeof avgSpeedMps === "number" && avgSpeedMps > 0 && typeof avgHrVal === "number" && avgHrVal > 0
+      ? roundNum((avgSpeedMps * 60) / avgHrVal, 2)
+      : null;
+
+  const fastestSplits = {};
+  for (const [key, label] of [
+    ["fastestSplit_1000", "1km"],
+    ["fastestSplit_1609", "1mile"],
+    ["fastestSplit_5000", "5km"],
+    ["fastestSplit_10000", "10km"],
+  ]) {
+    const v = pick(summary[key], detail[key]);
+    if (typeof v === "number" && v > 0) fastestSplits[label] = formatDuration(v);
+    else if (fitFastestSplits[label]) fastestSplits[label] = fitFastestSplits[label];
+  }
+
   const result = {
     activity_id: pick(detail.activityId, Number(activityId) || activityId),
     activity_name: pick(detail.activityName, summary.activityName),
     activity_type: activityType,
     start_time_local: formatIsoLocal(pick(summary.startTimeLocal, detail.startTimeLocal), tz),
+    distance_km: typeof distanceM === "number" ? roundNum(distanceM / 1000, 2) : null,
+    moving_duration: formatDuration(movingS),
+    moving_duration_s: roundNum(movingS, 1),
+    elapsed_duration: formatDuration(elapsedS),
+    elevation_gain_m: roundNum(pick(summary.elevationGain, detail.elevationGain), 0),
+    elevation_loss_m: roundNum(pick(summary.elevationLoss, detail.elevationLoss), 0),
     avg_pace_sec_per_km: paceSecPerKm(avgSpeedMps),
     avg_pace_per_km: formatPacePerKm(avgSpeedMps),
-    avg_hr: roundNum(pick(summary.averageHR, detail.averageHR), 1),
+    grade_adjusted_pace_sec_per_km: paceSecPerKm(gapSpeedMps),
+    grade_adjusted_pace_per_km: formatPacePerKm(gapSpeedMps),
+    avg_hr: avgHrVal,
     max_hr: roundNum(pick(summary.maxHR, detail.maxHR), 1),
     avg_cadence_spm: toDoubleFootCadence(
       pick(
@@ -1706,6 +1816,18 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
         detail.averageRunCadence,
         detail.averageRunningCadenceInStepsPerMinute
       )
+    ),
+    max_cadence_spm: toDoubleFootCadence(
+      pick(
+        summary.maxRunCadence,
+        summary.maxRunningCadenceInStepsPerMinute,
+        detail.maxRunCadence,
+        detail.maxRunningCadenceInStepsPerMinute
+      )
+    ),
+    avg_stride_length_cm: roundNum(
+      pick(summary.strideLength, summary.avgStrideLength, detail.avgStrideLength),
+      1
     ),
     avg_ground_contact_time_ms: roundNum(
       pick(
@@ -1734,6 +1856,13 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
       ),
       2
     ),
+    avg_power_w: roundNum(pick(summary.averagePower, summary.avgPower, detail.avgPower), 0),
+    normalized_power_w: roundNum(
+      pick(summary.normalizedPower, summary.normPower, detail.normPower),
+      0
+    ),
+    max_power_w: roundNum(pick(summary.maxPower, detail.maxPower), 0),
+    calories: roundNum(pick(summary.calories, detail.calories), 0),
     aerobic_te: roundNum(
       pick(
         summary.trainingEffect,
@@ -1756,8 +1885,13 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
       ),
       1
     ),
+    training_effect_label: pick(summary.trainingEffectLabel, detail.trainingEffectLabel),
+    efficiency_factor: pick(decoupling.efficiency_factor, efFallback),
+    aerobic_decoupling_pct: decoupling.aerobic_decoupling_pct,
     detail_level: detailLevel,
   };
+
+  if (Object.keys(fastestSplits).length) result.fastest_splits = fastestSplits;
 
   if (detailLevel !== "summary") {
     result.laps_source = lapsSource;
@@ -1774,6 +1908,9 @@ async function getActivityRunningDynamics(activityIdInput, env, detailInput = "s
           pick(lap.averageRunCadence, lap.averageRunningCadenceInStepsPerMinute)
         ),
       };
+      if (lap.averagePower !== undefined && lap.averagePower !== null) {
+        entry.avg_power_w = roundNum(lap.averagePower, 0);
+      }
       if (lap.splitType) entry.split_type = lap.splitType;
       return entry;
     });
