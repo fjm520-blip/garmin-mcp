@@ -773,7 +773,9 @@ test("handles tools/call get_activity_swimming_metrics (auto latest swim)", asyn
       }
     );
     const badRes = await worker.fetch(badReq, TEST_ENV);
-    const badPayload = JSON.parse((await badRes.json()).result.content[0].text);
+    const badRpc = await badRes.json();
+    assert.equal(badRpc.result.isError, true);
+    const badPayload = JSON.parse(badRpc.result.content[0].text);
     assert.match(badPayload.error, /not a swimming activity/);
   } finally {
     globalThis.fetch = originalFetch;

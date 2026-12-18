@@ -892,6 +892,36 @@ function formatDuration(seconds) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/**
+ * Compute fastest consecutive active-length splits (100m, 400m, 750m, 1000m, 1500m)
+ * from parsed FIT pool lengths when Garmin's activity summary omits fastestSplit_*.
+ */
+function computeFastestSwimSplits(lengths, poolLengthM) {
+  const out = {};
+  if (!Array.isArray(lengths) || !lengths.length || !poolLengthM || poolLengthM <= 0) {
+    return out;
+  }
+  const activeDurs = lengths
+    .filter((l) => l.type === "active" && typeof (l._raw_duration_s ?? l.duration_s) === "number" && (l._raw_duration_s ?? l.duration_s) > 0)
+    .map((l) => l._raw_duration_s ?? l.duration_s);
+  if (!activeDurs.length) return out;
+
+  for (const dist of [100, 400, 750, 1000, 1500]) {
+    if (dist % poolLengthM !== 0) continue;
+    const win = dist / poolLengthM;
+    if (activeDurs.length < win) continue;
+    let sum = 0;
+    for (let i = 0; i < win; i++) sum += activeDurs[i];
+    let best = sum;
+    for (let i = win; i < activeDurs.length; i++) {
+      sum += activeDurs[i] - activeDurs[i - win];
+      if (sum < best) best = sum;
+    }
+    out[`${dist}m`] = formatDuration(best);
+  }
+  return out;
+}
+
 /** Normalize a Garmin date/timestamp value to YYYY-MM-DD when possible. */
 function formatDateOnly(val) {
   if (val === undefined || val === null) return null;
@@ -1374,6 +1404,7 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
           duration: dur,
           averageSpeed: spd,
           averageHR: r[15] ?? null,
+          averageSWOLF: r[73] ?? null,
           averageStrokes:
             totalLapStrokes !== null && numLengths > 0
               ? totalLapStrokes / numLengths
@@ -1392,6 +1423,7 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
           length_index: idx + 1,
           type: isActive ? "active" : "rest",
           duration_s: roundNum(dur, 1),
+          _raw_duration_s: dur,
           strokes: strokes !== null ? roundNum(strokes, 0) : null,
           avg_pace_per_100m: isActive ? formatPacePer100m(spd) : null,
           swolf:
@@ -1461,6 +1493,9 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
     if (typeof val === "number" && val > 0) {
       fastestSplits[`${dist}m`] = formatDuration(val);
     }
+  }
+  if (!Object.keys(fastestSplits).length && fitLengths.length && poolLengthM) {
+    Object.assign(fastestSplits, computeFastestSwimSplits(fitLengths, poolLengthM));
   }
 
   const result = {
@@ -1563,7 +1598,9 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
     }),
   };
 
-  if (fitLengths.length) result.lengths = fitLengths;
+  if (fitLengths.length) {
+    result.lengths = fitLengths.map(({ _raw_duration_s, ...rest }) => rest);
+  }
   if (Object.keys(fastestSplits).length) result.fastest_splits = fastestSplits;
   if (Object.keys(errors).length) result.errors = errors;
   return result;
@@ -1741,7 +1778,14 @@ async function handleMcpPost(request, env) {
         return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
       }
 
+      const isToolError =
+        Boolean(data) &&
+        typeof data === "object" &&
+        !Array.isArray(data) &&
+        typeof data.error === "string";
+
       return jsonRpcResult(id, {
+        ...(isToolError ? { isError: true } : {}),
         content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
       });
     } catch (err) {
