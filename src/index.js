@@ -5,9 +5,31 @@
 
 const GARMIN_BASE_URL = "https://personal.connectapi.garmin.com";
 const TOKEN_TTL_MS = 5.5 * 60 * 60 * 1000; // Refresh slightly before 6h expiry
+const ACTIVITY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Completed activities & FIT parses are immutable
+const SHORT_CACHE_TTL_MS = 15 * 60 * 1000; // Health & fitness metrics short cache (15m)
+const MAX_CACHE_ENTRIES = 50;
 
 let cachedBearerToken = null;
 let cachedTokenExpiresAt = 0;
+const responseCache = new Map();
+
+function cacheGet(key) {
+  const hit = responseCache.get(key);
+  if (!hit) return undefined;
+  if (Date.now() > hit.expiresAt) {
+    responseCache.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function cacheSet(key, value, ttlMs) {
+  if (responseCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = responseCache.keys().next().value;
+    if (firstKey !== undefined) responseCache.delete(firstKey);
+  }
+  responseCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
 
 const MCP_TOOLS = [
   {
@@ -65,7 +87,7 @@ const MCP_TOOLS = [
   {
     name: "get_activity_running_dynamics",
     description:
-      "Read-only query of running dynamics, training effect, exercise load, and per-km lap splits for a Garmin running activity. Automatically fetches the latest running activity if activity_id is omitted.",
+      "Read-only query of running dynamics, training effect, exercise load, laps, and per-km FIT segments for a Garmin running activity. Automatically fetches the latest running activity if activity_id is omitted.",
     inputSchema: {
       type: "object",
       properties: {
@@ -74,13 +96,19 @@ const MCP_TOOLS = [
           description:
             "Garmin activity ID (optional; if omitted, automatically fetches the latest running activity).",
         },
+        detail: {
+          type: "string",
+          enum: ["summary", "segments", "full"],
+          description:
+            "Response verbosity: 'summary' (metrics only), 'segments' (default, includes laps & 1km FIT segments), or 'full' (adds downsampled time-series).",
+        },
       },
     },
   },
   {
     name: "get_activity_swimming_metrics",
     description:
-      "Read-only query of swimming metrics (distance, pool length, active lengths, pace per 100m, SWOLF, strokes per length, stroke distance, swim cadence, HR, training effect, exercise load, fastest splits, and laps) for a Garmin swimming activity. Automatically fetches the latest swimming activity if activity_id is omitted.",
+      "Read-only query of swimming metrics (distance, pool length, active lengths, pace per 100m, SWOLF, strokes per length, stroke distance, swim cadence, HR, training effect, exercise load, fastest splits, laps, and per-length FIT breakdown) for a Garmin swimming activity. Automatically fetches the latest swimming activity if activity_id is omitted.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,13 +117,19 @@ const MCP_TOOLS = [
           description:
             "Garmin activity ID (optional; if omitted, automatically fetches the latest swimming activity).",
         },
+        detail: {
+          type: "string",
+          enum: ["summary", "segments", "full"],
+          description:
+            "Response verbosity: 'summary' (metrics & fastest splits only), 'segments' (default, includes laps & lengths), or 'full' (all lengths).",
+        },
       },
     },
   },
   {
     name: "get_activity_cycling_metrics",
     description:
-      "Read-only query of cycling metrics (distance, moving/elapsed time, speed, elevation gain, VAM, avg/normalized/max power, VI, IF, TSS, L/R balance, power curve, cadence, HR, training effect, exercise load, and laps) for a Garmin cycling activity. Automatically fetches the latest cycling activity if activity_id is omitted.",
+      "Read-only query of cycling metrics (distance, moving/elapsed time, speed, elevation gain, VAM, avg/normalized/max power, VI, IF, TSS, FTP, L/R balance, power curve, cadence, HR, training effect, exercise load, laps, and 5km FIT segments) for a Garmin cycling activity. Automatically fetches the latest cycling activity if activity_id is omitted.",
     inputSchema: {
       type: "object",
       properties: {
@@ -103,6 +137,12 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Garmin activity ID (optional; if omitted, automatically fetches the latest cycling activity).",
+        },
+        detail: {
+          type: "string",
+          enum: ["summary", "segments", "full"],
+          description:
+            "Response verbosity: 'summary' (metrics only), 'segments' (default, includes laps & 5km FIT segments + power curve), or 'full' (adds downsampled time-series).",
         },
       },
     },
@@ -756,11 +796,11 @@ function readFitFieldValue(dv, pos, size, baseType, le) {
 }
 
 /**
- * Parse FIT binary bytes for Lap (global msg 19) and Length (global msg 101) records.
+ * Parse FIT binary bytes for Lap (msg 19), Length (msg 101), and Record (msg 20) data.
  */
-function parseFitSplits(fitBytes) {
+function parseFitSplits(fitBytes, { includeRecords = false } = {}) {
   if (!(fitBytes instanceof Uint8Array) || fitBytes.length < 14) {
-    return { laps: [], lengths: [] };
+    return { laps: [], lengths: [], records: [] };
   }
   const headerSize = fitBytes[0];
   if (
@@ -770,7 +810,7 @@ function parseFitSplits(fitBytes) {
     fitBytes[10] !== 0x49 ||
     fitBytes[11] !== 0x54
   ) {
-    return { laps: [], lengths: [] };
+    return { laps: [], lengths: [], records: [] };
   }
 
   const dv = new DataView(fitBytes.buffer, fitBytes.byteOffset, fitBytes.byteLength);
@@ -781,6 +821,7 @@ function parseFitSplits(fitBytes) {
   const defs = Object.create(null);
   const laps = [];
   const lengths = [];
+  const records = [];
 
   while (pos < end) {
     const hdr = fitBytes[pos++];
@@ -833,27 +874,228 @@ function parseFitSplits(fitBytes) {
         }
         if (def.globalMsgNum === 19) laps.push(rec);
         else lengths.push(rec);
+      } else if (includeRecords && def.globalMsgNum === 20) {
+        let ts = null, dist = null, alt = null, spd = null, hr = null, cad = null, pwr = null;
+        let fpos = msgStart;
+        for (const f of def.fields) {
+          const n = f.num;
+          if (n === 253 || n === 5 || n === 2 || n === 78 || n === 6 || n === 73 || n === 3 || n === 4 || n === 7) {
+            const val = readFitFieldValue(dv, fpos, f.size, f.baseType, def.le);
+            if (val !== null) {
+              if (n === 253) ts = val;
+              else if (n === 5) dist = val / 100;
+              else if (n === 78) alt = val / 5 - 500;
+              else if (n === 2 && alt === null) alt = val / 5 - 500;
+              else if (n === 73) spd = val / 1000;
+              else if (n === 6 && spd === null) spd = val / 1000;
+              else if (n === 3) hr = val;
+              else if (n === 4) cad = val;
+              else if (n === 7) pwr = val;
+            }
+          }
+          fpos += f.size;
+        }
+        if (ts !== null || dist !== null) {
+          records.push({ ts, dist, alt, spd, hr, cad, pwr });
+        }
       }
       pos = msgStart + def.totalBytes;
     }
   }
 
-  return { laps, lengths };
+  return { laps, lengths, records };
 }
 
 /**
- * Download and parse a Garmin activity's .FIT file to extract lap and length records.
+ * Download and parse a Garmin activity's .FIT file (with isolate-memory caching).
  */
-async function fetchFitActivitySplits(encodedId, env) {
+async function fetchFitActivitySplits(encodedId, env, { includeRecords = false } = {}) {
+  const cacheKey = `fit:${encodedId}:${includeRecords ? "rec" : "lap"}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
   const bin = await fetchGarminBinary(`/download-service/files/activity/${encodedId}`, env);
-  if (bin?.__upstreamError) return { error: upstreamError("activity_fit", bin), laps: [], lengths: [] };
+  if (bin?.__upstreamError) {
+    return { error: upstreamError("activity_fit", bin), laps: [], lengths: [], records: [] };
+  }
   try {
     const fitBytes = await extractFitFromZip(bin);
-    if (!fitBytes) return { error: "Failed to extract .FIT from activity archive", laps: [], lengths: [] };
-    return parseFitSplits(fitBytes);
+    if (!fitBytes) {
+      return { error: "Failed to extract .FIT from activity archive", laps: [], lengths: [], records: [] };
+    }
+    const parsed = parseFitSplits(fitBytes, { includeRecords });
+    cacheSet(cacheKey, parsed, ACTIVITY_CACHE_TTL_MS);
+    return parsed;
   } catch (err) {
-    return { error: `FIT parse error: ${err.message}`, laps: [], lengths: [] };
+    return { error: `FIT parse error: ${err.message}`, laps: [], lengths: [], records: [] };
   }
+}
+
+/** Compute Normalized Power (30s rolling average 4th root) from a sequence of watt samples. */
+function computeNormalizedPower(powers) {
+  if (!powers || powers.length < 30) return null;
+  let winSum = 0;
+  let sumPow4 = 0;
+  let count = 0;
+  for (let i = 0; i < powers.length; i++) {
+    winSum += powers[i];
+    if (i >= 30) winSum -= powers[i - 30];
+    if (i >= 29) {
+      const avg30 = winSum / 30;
+      sumPow4 += avg30 * avg30 * avg30 * avg30;
+      count++;
+    }
+  }
+  return count > 0 ? Math.round(Math.pow(sumPow4 / count, 0.25)) : null;
+}
+
+/** Compute power curve (5s, 1m, 5m, 20m, 1h, 2h, 5h) from per-second FIT records. */
+function computePowerCurveFromRecords(records) {
+  const out = {};
+  if (!Array.isArray(records) || records.length < 5) return out;
+  const powers = records.map((r) => (typeof r.pwr === "number" ? r.pwr : 0));
+  if (!powers.some((p) => p > 0)) return out;
+  const prefix = new Float64Array(powers.length + 1);
+  for (let i = 0; i < powers.length; i++) prefix[i + 1] = prefix[i] + powers[i];
+
+  for (const [sec, label] of [
+    [5, "5s"],
+    [60, "1m"],
+    [300, "5m"],
+    [1200, "20m"],
+    [3600, "1h"],
+    [7200, "2h"],
+    [18000, "5h"],
+  ]) {
+    if (powers.length < sec) continue;
+    let best = 0;
+    for (let i = sec; i <= powers.length; i++) {
+      const avg = (prefix[i] - prefix[i - sec]) / sec;
+      if (avg > best) best = avg;
+    }
+    if (best > 0) out[label] = Math.round(best);
+  }
+  return out;
+}
+
+/** Slice FIT records into distance segments (e.g. 5000m for cycling, 1000m for running). */
+function buildFitSegments(records, { segmentMeters = 5000, sport = "cycling" } = {}) {
+  if (!Array.isArray(records) || records.length < 2) return [];
+  const buckets = new Map();
+  for (const r of records) {
+    if (typeof r.dist !== "number") continue;
+    const idx = Math.floor(r.dist / segmentMeters);
+    if (!buckets.has(idx)) buckets.set(idx, []);
+    buckets.get(idx).push(r);
+  }
+  const indices = [...buckets.keys()].sort((a, b) => a - b);
+  const segments = [];
+  for (const idx of indices) {
+    const pts = buckets.get(idx);
+    if (pts.length < 2) continue;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const distM = Math.max(0, last.dist - first.dist);
+    if (distM < segmentMeters * 0.05) continue;
+    const durS =
+      typeof first.ts === "number" && typeof last.ts === "number" && last.ts > first.ts
+        ? last.ts - first.ts
+        : pts.length;
+
+    let elevStart = null, elevEnd = null, elevGain = 0, gainAnchor = null;
+    let hrSum = 0, hrCnt = 0, hrMax = null;
+    let cadSum = 0, cadCnt = 0;
+    let pwrSum = 0, pwrCnt = 0;
+    const pwrArr = [];
+
+    for (const p of pts) {
+      if (typeof p.alt === "number") {
+        if (elevStart === null) elevStart = p.alt;
+        elevEnd = p.alt;
+        if (gainAnchor === null) {
+          gainAnchor = p.alt;
+        } else if (p.alt - gainAnchor >= 1) {
+          elevGain += p.alt - gainAnchor;
+          gainAnchor = p.alt;
+        } else if (p.alt < gainAnchor - 1) {
+          gainAnchor = p.alt;
+        }
+      }
+      if (typeof p.hr === "number" && p.hr > 0) {
+        hrSum += p.hr;
+        hrCnt++;
+        if (hrMax === null || p.hr > hrMax) hrMax = p.hr;
+      }
+      if (typeof p.cad === "number" && p.cad > 0) {
+        cadSum += p.cad;
+        cadCnt++;
+      }
+      if (typeof p.pwr === "number") {
+        pwrSum += p.pwr;
+        pwrCnt++;
+        pwrArr.push(p.pwr);
+      }
+    }
+
+    if (elevStart !== null && elevEnd !== null && elevEnd > elevStart) {
+      elevGain = Math.max(elevGain, elevEnd - elevStart);
+    }
+
+    const seg = {
+      segment_index: segments.length + 1,
+      start_km: roundNum(first.dist / 1000, 2),
+      end_km: roundNum(last.dist / 1000, 2),
+      distance_km: roundNum(distM / 1000, 2),
+      duration_s: roundNum(durS, 0),
+      duration: formatDuration(durS),
+      elevation_start_m: roundNum(elevStart, 0),
+      elevation_end_m: roundNum(elevEnd, 0),
+      elevation_gain_m: roundNum(elevGain, 0),
+      avg_grade_pct:
+        elevStart !== null && elevEnd !== null && distM > 0
+          ? roundNum(((elevEnd - elevStart) / distM) * 100, 1)
+          : null,
+      avg_hr: hrCnt ? roundNum(hrSum / hrCnt, 1) : null,
+      max_hr: hrMax,
+    };
+
+    if (sport === "cycling") {
+      seg.avg_speed_kmh = durS > 0 ? roundNum((distM / durS) * 3.6, 2) : null;
+      seg.vam_m_per_h = durS > 0 && elevGain > 0 ? roundNum(elevGain / (durS / 3600), 0) : null;
+      seg.avg_power_w = pwrCnt ? roundNum(pwrSum / pwrCnt, 0) : null;
+      seg.normalized_power_w = computeNormalizedPower(pwrArr);
+      seg.avg_cadence_rpm = cadCnt ? roundNum(cadSum / cadCnt, 0) : null;
+    } else {
+      const avgSpeedMps = durS > 0 ? distM / durS : null;
+      seg.avg_speed_mps = roundNum(avgSpeedMps, 3);
+      seg.avg_pace_sec_per_km = paceSecPerKm(avgSpeedMps);
+      seg.avg_pace_per_km = formatPacePerKm(avgSpeedMps);
+      seg.avg_cadence_spm = cadCnt ? toDoubleFootCadence(cadSum / cadCnt) : null;
+    }
+    segments.push(seg);
+  }
+  return segments;
+}
+
+/** Downsample FIT records to ~maxPoints evenly spaced samples for detail='full'. */
+function downsampleFitRecords(records, maxPoints = 120) {
+  if (!Array.isArray(records) || !records.length) return [];
+  const step = Math.max(1, Math.floor(records.length / maxPoints));
+  const t0 = typeof records[0].ts === "number" ? records[0].ts : 0;
+  const series = [];
+  for (let i = 0; i < records.length; i += step) {
+    const r = records[i];
+    series.push({
+      elapsed_s: typeof r.ts === "number" ? r.ts - t0 : i,
+      distance_km: typeof r.dist === "number" ? roundNum(r.dist / 1000, 2) : null,
+      altitude_m: typeof r.alt === "number" ? roundNum(r.alt, 0) : null,
+      speed_kmh: typeof r.spd === "number" ? roundNum(r.spd * 3.6, 1) : null,
+      power_w: typeof r.pwr === "number" ? roundNum(r.pwr, 0) : null,
+      hr: typeof r.hr === "number" ? r.hr : null,
+      cadence: typeof r.cad === "number" ? r.cad : null,
+    });
+  }
+  return series;
 }
 
 /**
@@ -892,16 +1134,26 @@ function toDoubleFootCadence(raw) {
   return Number(spm.toFixed(1));
 }
 
+/** Numeric pace in seconds per km; null if invalid. */
+function paceSecPerKm(rawSpeed, { allowDecimeterScale = false } = {}) {
+  if (typeof rawSpeed !== "number" || !Number.isFinite(rawSpeed) || rawSpeed <= 0) return null;
+  const speedMps = allowDecimeterScale && rawSpeed < 1.2 ? rawSpeed * 10 : rawSpeed;
+  return Math.round(1000 / speedMps);
+}
+
+/** Numeric swimming pace in seconds per 100m; null if invalid. */
+function paceSecPer100m(speedMps) {
+  if (typeof speedMps !== "number" || !Number.isFinite(speedMps) || speedMps <= 0) return null;
+  return Math.round(100 / speedMps);
+}
+
 /**
  * Convert speed to running pace formatted as M'SS"/km.
  * When allowDecimeterScale is true, values < 1.2 (Garmin biometric 0.1 m/s unit) are scaled by 10.
  */
 function formatPacePerKm(rawSpeed, { allowDecimeterScale = false } = {}) {
-  if (typeof rawSpeed !== "number" || !Number.isFinite(rawSpeed) || rawSpeed <= 0) {
-    return null;
-  }
-  const speedMps = allowDecimeterScale && rawSpeed < 1.2 ? rawSpeed * 10 : rawSpeed;
-  const totalSec = Math.round(1000 / speedMps);
+  const totalSec = paceSecPerKm(rawSpeed, { allowDecimeterScale });
+  if (totalSec === null) return null;
   const minutes = Math.floor(totalSec / 60);
   const seconds = totalSec % 60;
   return `${minutes}'${String(seconds).padStart(2, "0")}"/km`;
@@ -911,13 +1163,55 @@ function formatPacePerKm(rawSpeed, { allowDecimeterScale = false } = {}) {
  * Convert swimming speed (m/s) to pace formatted as M:SS/100m.
  */
 function formatPacePer100m(speedMps) {
-  if (typeof speedMps !== "number" || !Number.isFinite(speedMps) || speedMps <= 0) {
-    return null;
-  }
-  const totalSec = Math.round(100 / speedMps);
+  const totalSec = paceSecPer100m(speedMps);
+  if (totalSec === null) return null;
   const minutes = Math.floor(totalSec / 60);
   const seconds = totalSec % 60;
   return `${minutes}:${String(seconds).padStart(2, "0")}/100m`;
+}
+
+/** Normalize Garmin local datetime strings into ISO 8601 with timezone offset (e.g. +08:00). */
+function formatIsoLocal(val, timeZone = "Asia/Taipei") {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  // Already has timezone offset or Z
+  if (/[+-]\d{2}:\d{2}$|Z$/.test(s)) return s;
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+  if (!m) return s;
+  let offset = "+08:00";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      timeZoneName: "shortOffset",
+    }).formatToParts(new Date(`${m[1]}T${m[2]}Z`));
+    const tzName = parts.find((p) => p.type === "timeZoneName")?.value || "";
+    const om = tzName.match(/^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/);
+    if (om) {
+      offset = `${om[1]}${om[2].padStart(2, "0")}:${(om[3] || "00").padStart(2, "0")}`;
+    } else if (tzName === "GMT" || tzName === "UTC") {
+      offset = "+00:00";
+    }
+  } catch {
+    // Fallback to +08:00
+  }
+  return `${m[1]}T${m[2]}${offset}`;
+}
+
+/** Normalize activity_type aliases for Garmin search API. */
+function normalizeActivityTypeFilter(typeInput) {
+  const t = String(typeInput || "").trim().toLowerCase();
+  if (!t) return null;
+  if (["swim", "lap_swimming", "open_water_swimming"].includes(t)) return "swimming";
+  if (["run", "trail_running", "treadmill_running", "track_running", "street_running"].includes(t)) return "running";
+  if (["bike", "biking", "ride", "road_biking", "indoor_cycling", "mountain_biking", "gravel_cycling", "virtual_ride"].includes(t)) return "cycling";
+  return t;
+}
+
+/** Normalize detail level ('summary' | 'segments' | 'full'). */
+function normalizeDetailLevel(input) {
+  const v = String(input || "segments").trim().toLowerCase();
+  return v === "summary" || v === "full" ? v : "segments";
 }
 
 /** Format seconds as M:SS (or H:MM:SS when >= 3600s). */
@@ -1074,10 +1368,15 @@ function formatLocalTime(localMs, gmtMs, timeZone) {
 }
 
 /**
- * Aggregate daily biometric metrics for a given date.
+ * Aggregate daily biometric metrics for a given date (15m cache when not in debug mode).
  */
 async function getGarminHealth(dateInput, env, { debug = false } = {}) {
   const dateStr = resolveDate(dateInput, env.TIMEZONE || "Asia/Taipei");
+  const cacheKey = `health:${dateStr}:${env.TIMEZONE || "Asia/Taipei"}`;
+  if (!debug) {
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+  }
 
   const [sumData, sleepData, hrvData] = await Promise.all([
     fetchGarmin(
@@ -1186,11 +1485,12 @@ async function getGarminHealth(dateInput, env, { debug = false } = {}) {
   if (water !== null) result.water_ml = water;
   if (Object.keys(errors).length) result.errors = errors;
   if (debug) result.raw = { daily_summary: sumData, sleep: sleepData, hrv: hrvData };
+  else if (!Object.keys(errors).length) cacheSet(cacheKey, result, SHORT_CACHE_TTL_MS);
   return result;
 }
 
 /**
- * Fetch/search Garmin activities with optional date range, type, keyword, and pagination.
+ * Fetch/search Garmin activities with optional date range, type alias, keyword, and pagination.
  */
 async function getGarminActivities(argsInput, env) {
   const opts =
@@ -1203,7 +1503,7 @@ async function getGarminActivities(argsInput, env) {
 
   const params = new URLSearchParams({
     start: String(offset),
-    limit: String(limit),
+    limit: String(limit + 1), // +1 lookahead to compute has_more accurately
   });
   if (opts.start_date) {
     params.set("startDate", resolveDate(String(opts.start_date), tz));
@@ -1211,8 +1511,9 @@ async function getGarminActivities(argsInput, env) {
   if (opts.end_date) {
     params.set("endDate", resolveDate(String(opts.end_date), tz));
   }
-  if (opts.activity_type && String(opts.activity_type).trim()) {
-    params.set("activityType", String(opts.activity_type).trim());
+  const normalizedType = normalizeActivityTypeFilter(opts.activity_type);
+  if (normalizedType) {
+    params.set("activityType", normalizedType);
   }
   if (opts.search && String(opts.search).trim()) {
     params.set("search", String(opts.search).trim());
@@ -1223,24 +1524,63 @@ async function getGarminActivities(argsInput, env) {
     env
   );
 
-  if (!Array.isArray(raw)) return raw;
-  return raw.map((act) => ({
+  if (raw?.__upstreamError) {
+    return {
+      error_code: "UPSTREAM_ERROR",
+      error: upstreamError("activity_list", raw),
+    };
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      activities: [],
+      count: 0,
+      offset,
+      limit,
+      has_more: false,
+      next_offset: null,
+    };
+  }
+
+  const hasMore = raw.length > limit;
+  const page = hasMore ? raw.slice(0, limit) : raw;
+  const activities = page.map((act) => ({
     activity_id: act.activityId ?? null,
     name: act.activityName || "Activity",
     type: act.activityType?.typeKey || null,
-    start_time_local: act.startTimeLocal || null,
+    start_time_local: formatIsoLocal(act.startTimeLocal, tz),
     duration_minutes: act.duration ? Math.round(act.duration / 60) : 0,
     distance_km: act.distance ? Number((act.distance / 1000).toFixed(2)) : 0,
     calories: act.calories ?? null,
     avg_hr: act.averageHR ?? null,
   }));
+
+  return {
+    activities,
+    count: activities.length,
+    offset,
+    limit,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + activities.length : null,
+  };
+}
+
+/** Cached wrapper for /activity-service/activity/{id}. */
+async function fetchActivityDetailCached(encodedId, env) {
+  const key = `act_detail:${encodedId}`;
+  const cached = cacheGet(key);
+  if (cached) return cached;
+  const data = await fetchGarmin(`/activity-service/activity/${encodedId}`, env);
+  if (!data?.__upstreamError) cacheSet(key, data, ACTIVITY_CACHE_TTL_MS);
+  return data;
 }
 
 /**
  * Fetch running dynamics, training effect, exercise load, and per-km laps
  * for a specific activity or the latest running activity.
  */
-async function getActivityRunningDynamics(activityIdInput, env) {
+async function getActivityRunningDynamics(activityIdInput, env, detailInput = "segments") {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const detailLevel = normalizeDetailLevel(detailInput);
   let activityId =
     activityIdInput !== undefined &&
     activityIdInput !== null &&
@@ -1272,6 +1612,7 @@ async function getActivityRunningDynamics(activityIdInput, env) {
     if (!latestRun?.activityId) {
       const errMsg = upstreamError("activity_list", list);
       return {
+        error_code: errMsg ? "UPSTREAM_ERROR" : "ACTIVITY_NOT_FOUND",
         error: errMsg
           ? `Failed to find latest running activity (${errMsg})`
           : "No recent running activity found.",
@@ -1282,8 +1623,10 @@ async function getActivityRunningDynamics(activityIdInput, env) {
 
   const encodedId = encodeURIComponent(activityId);
   const [detailData, splitsData] = await Promise.all([
-    fetchGarmin(`/activity-service/activity/${encodedId}`, env),
-    fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
+    fetchActivityDetailCached(encodedId, env),
+    detailLevel === "summary"
+      ? Promise.resolve(null)
+      : fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
   ]);
 
   const errors = {};
@@ -1299,7 +1642,8 @@ async function getActivityRunningDynamics(activityIdInput, env) {
   );
   if (activityType && !String(activityType).toLowerCase().includes("running")) {
     return {
-      error: `Activity ${activityId} is of type '${activityType}', not a running activity. Use get_activity_swimming_metrics for swimming activities.`,
+      error_code: "INVALID_ACTIVITY_TYPE",
+      error: `Activity ${activityId} is of type '${activityType}', not a running activity. Use get_activity_swimming_metrics or get_activity_cycling_metrics instead.`,
       activity_id: pick(detail.activityId, Number(activityId) || activityId),
       activity_name: pick(detail.activityName, summary.activityName),
       activity_type: activityType,
@@ -1307,42 +1651,52 @@ async function getActivityRunningDynamics(activityIdInput, env) {
   }
 
   const splits = ok(splitsData);
-
   let rawLaps = Array.isArray(splits?.lapDTOs)
     ? splits.lapDTOs
     : Array.isArray(splits)
       ? splits
       : [];
   let lapsSource = rawLaps.length ? "splits" : null;
+  let fitSegments = [];
+  let fitSeries = [];
 
   if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
     rawLaps = detail.splitSummaries;
     lapsSource = "splitSummaries";
   }
 
-  if (!rawLaps.length && splitsData?.__upstreamError) {
-    const fit = await fetchFitActivitySplits(encodedId, env);
-    if (fit.laps.length) {
-      rawLaps = fit.laps.map((r, idx) => ({
-        lapIndex: idx + 1,
-        distance: r[9] !== undefined ? r[9] / 100 : null,
-        duration: r[8] !== undefined ? r[8] / 1000 : r[7] !== undefined ? r[7] / 1000 : null,
-        averageSpeed: r[110] !== undefined ? r[110] / 1000 : r[13] !== undefined ? r[13] / 1000 : null,
-        averageHR: r[15] ?? null,
-        averageRunCadence: r[17] ?? null,
-      }));
-      lapsSource = "fit";
-    } else {
-      const splitsErr = upstreamError("activity_splits", splitsData);
-      if (splitsErr) errors.activity_splits = splitsErr;
-      if (fit.error) errors.activity_fit = fit.error;
+  if (detailLevel !== "summary") {
+    const needFit = !rawLaps.length || detailLevel === "full" || rawLaps.length <= 1;
+    if (needFit) {
+      const fit = await fetchFitActivitySplits(encodedId, env, { includeRecords: true });
+      if (!rawLaps.length && fit.laps.length) {
+        rawLaps = fit.laps.map((r, idx) => ({
+          lapIndex: idx + 1,
+          distance: r[9] !== undefined ? r[9] / 100 : null,
+          duration: r[8] !== undefined ? r[8] / 1000 : r[7] !== undefined ? r[7] / 1000 : null,
+          averageSpeed: r[110] !== undefined ? r[110] / 1000 : r[13] !== undefined ? r[13] / 1000 : null,
+          averageHR: r[15] ?? null,
+          averageRunCadence: r[17] ?? null,
+        }));
+        lapsSource = "fit";
+      } else if (!rawLaps.length && fit.error) {
+        errors.activity_fit = fit.error;
+      }
+      if (fit.records.length) {
+        fitSegments = buildFitSegments(fit.records, { segmentMeters: 1000, sport: "running" });
+        if (detailLevel === "full") fitSeries = downsampleFitRecords(fit.records, 120);
+      }
     }
   }
 
+  const avgSpeedMps = pick(summary.averageSpeed, detail.averageSpeed);
   const result = {
     activity_id: pick(detail.activityId, Number(activityId) || activityId),
     activity_name: pick(detail.activityName, summary.activityName),
-    start_time_local: pick(summary.startTimeLocal, detail.startTimeLocal),
+    activity_type: activityType,
+    start_time_local: formatIsoLocal(pick(summary.startTimeLocal, detail.startTimeLocal), tz),
+    avg_pace_sec_per_km: paceSecPerKm(avgSpeedMps),
+    avg_pace_per_km: formatPacePerKm(avgSpeedMps),
     avg_hr: roundNum(pick(summary.averageHR, detail.averageHR), 1),
     max_hr: roundNum(pick(summary.maxHR, detail.maxHR), 1),
     avg_cadence_spm: toDoubleFootCadence(
@@ -1402,13 +1756,19 @@ async function getActivityRunningDynamics(activityIdInput, env) {
       ),
       1
     ),
-    laps_source: lapsSource,
-    laps: rawLaps.map((lap, idx) => {
+    detail_level: detailLevel,
+  };
+
+  if (detailLevel !== "summary") {
+    result.laps_source = lapsSource;
+    result.laps = rawLaps.map((lap, idx) => {
       const entry = {
         lap_index: pick(lap.lapIndex, idx + 1),
         distance_m: roundNum(lap.distance, 1),
         duration_s: roundNum(lap.duration, 1),
         avg_speed_mps: roundNum(lap.averageSpeed, 3),
+        avg_pace_sec_per_km: paceSecPerKm(lap.averageSpeed),
+        avg_pace_per_km: formatPacePerKm(lap.averageSpeed),
         avg_hr: roundNum(lap.averageHR, 1),
         avg_cadence_spm: toDoubleFootCadence(
           pick(lap.averageRunCadence, lap.averageRunningCadenceInStepsPerMinute)
@@ -1416,8 +1776,10 @@ async function getActivityRunningDynamics(activityIdInput, env) {
       };
       if (lap.splitType) entry.split_type = lap.splitType;
       return entry;
-    }),
-  };
+    });
+    if (fitSegments.length) result.segments = fitSegments;
+    if (fitSeries.length) result.series = fitSeries;
+  }
 
   const runMissing = [];
   if (result.avg_ground_contact_time_ms === null) runMissing.push("ground_contact_time");
@@ -1426,7 +1788,7 @@ async function getActivityRunningDynamics(activityIdInput, env) {
     sport: "running",
     avgHr: result.avg_hr,
     avgPower: pick(summary.averagePower, detail.avgPower),
-    lapsCount: result.laps.length,
+    lapsCount: (result.laps || []).length,
     extraMissing: runMissing,
   });
 
@@ -1438,7 +1800,9 @@ async function getActivityRunningDynamics(activityIdInput, env) {
  * Fetch swimming metrics, stroke efficiency, training effect, exercise load,
  * fastest splits, and laps for a specific activity or the latest swimming activity.
  */
-async function getActivitySwimmingMetrics(activityIdInput, env) {
+async function getActivitySwimmingMetrics(activityIdInput, env, detailInput = "segments") {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const detailLevel = normalizeDetailLevel(detailInput);
   let activityId =
     activityIdInput !== undefined &&
     activityIdInput !== null &&
@@ -1471,6 +1835,7 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
     if (!listItem?.activityId) {
       const errMsg = upstreamError("activity_list", list);
       return {
+        error_code: errMsg ? "UPSTREAM_ERROR" : "ACTIVITY_NOT_FOUND",
         error: errMsg
           ? `Failed to find latest swimming activity (${errMsg})`
           : "No recent swimming activity found.",
@@ -1481,8 +1846,10 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
 
   const encodedId = encodeURIComponent(activityId);
   const [detailData, splitsData] = await Promise.all([
-    fetchGarmin(`/activity-service/activity/${encodedId}`, env),
-    fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
+    fetchActivityDetailCached(encodedId, env),
+    detailLevel === "summary"
+      ? Promise.resolve(null)
+      : fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
   ]);
 
   const errors = {};
@@ -1499,7 +1866,8 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
   );
   if (activityType && !String(activityType).toLowerCase().includes("swim")) {
     return {
-      error: `Activity ${activityId} is of type '${activityType}', not a swimming activity. Use get_activity_running_dynamics for running activities.`,
+      error_code: "INVALID_ACTIVITY_TYPE",
+      error: `Activity ${activityId} is of type '${activityType}', not a swimming activity. Use get_activity_running_dynamics or get_activity_cycling_metrics instead.`,
       activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
       activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
       activity_type: activityType,
@@ -1521,7 +1889,16 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
     lapsSource = "splitSummaries";
   }
 
-  if (!rawLaps.length) {
+  const hasFastestInSummary = [100, 400, 750, 1000, 1500].some(
+    (d) =>
+      typeof pick(
+        summary[`fastestSplit_${d}`],
+        detail[`fastestSplit_${d}`],
+        listItem?.[`fastestSplit_${d}`]
+      ) === "number"
+  );
+
+  if (!rawLaps.length && (detailLevel !== "summary" || !hasFastestInSummary)) {
     const fit = await fetchFitActivitySplits(encodedId, env);
     if (fit.laps.length || fit.lengths.length) {
       lapsSource = "fit";
@@ -1565,6 +1942,7 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
           duration_s: roundNum(dur, 1),
           _raw_duration_s: dur,
           strokes: strokes !== null ? roundNum(strokes, 0) : null,
+          avg_pace_sec_per_100m: isActive ? paceSecPer100m(spd) : null,
           avg_pace_per_100m: isActive ? formatPacePer100m(spd) : null,
           swolf:
             isActive && typeof dur === "number" && typeof strokes === "number"
@@ -1600,11 +1978,7 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
       ? roundNum(rawPoolLength > 100 ? rawPoolLength / 100 : rawPoolLength, 1)
       : null;
 
-  const totalStrokes = pick(
-    summary.totalNumberOfStrokes,
-    detail.strokes,
-    listItem?.strokes
-  );
+  const totalStrokes = pick(summary.totalNumberOfStrokes, detail.strokes, listItem?.strokes);
   const rawStrokeDist = pick(
     summary.averageStrokeDistance,
     detail.avgStrokeDistance,
@@ -1641,15 +2015,10 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
   const result = {
     activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
     activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
-    activity_type: pick(
-      detail.activityTypeDTO?.typeKey,
-      detail.activityType?.typeKey,
-      listItem?.activityType?.typeKey
-    ),
-    start_time_local: pick(
-      summary.startTimeLocal,
-      detail.startTimeLocal,
-      listItem?.startTimeLocal
+    activity_type: activityType,
+    start_time_local: formatIsoLocal(
+      pick(summary.startTimeLocal, detail.startTimeLocal, listItem?.startTimeLocal),
+      tz
     ),
     distance_m: roundNum(distanceM, 1),
     pool_length_m: poolLengthM,
@@ -1662,7 +2031,9 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
     moving_duration_s: roundNum(movingS, 1),
     elapsed_duration: formatDuration(elapsedS),
     rest_duration_s: restS,
+    avg_pace_sec_per_100m: paceSecPer100m(avgSpeed),
     avg_pace_per_100m: formatPacePer100m(avgSpeed),
+    max_pace_sec_per_100m: paceSecPer100m(maxSpeed),
     max_pace_per_100m: formatPacePer100m(maxSpeed),
     avg_swolf: roundNum(
       pick(summary.averageSWOLF, detail.averageSwolf, listItem?.averageSwolf),
@@ -1715,12 +2086,17 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
       detail.trainingEffectLabel,
       listItem?.trainingEffectLabel
     ),
-    laps_source: lapsSource,
-    laps: rawLaps.map((lap, idx) => {
+    detail_level: detailLevel,
+  };
+
+  if (detailLevel !== "summary") {
+    result.laps_source = lapsSource;
+    result.laps = rawLaps.map((lap, idx) => {
       const entry = {
         lap_index: pick(lap.lapIndex, idx + 1),
         distance_m: roundNum(lap.distance, 1),
         duration_s: roundNum(lap.duration, 1),
+        avg_pace_sec_per_100m: paceSecPer100m(lap.averageSpeed),
         avg_pace_per_100m: formatPacePer100m(lap.averageSpeed),
         avg_hr: roundNum(lap.averageHR, 1),
         avg_swolf: roundNum(pick(lap.averageSWOLF, lap.averageSwolf), 1),
@@ -1735,25 +2111,25 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
       }
       if (lap.swimStroke) entry.swim_stroke = lap.swimStroke;
       return entry;
-    }),
-  };
-
-  if (fitLengths.length) {
-    result.lengths = fitLengths.map(({ _raw_duration_s, ...rest }) => rest);
+    });
+    if (fitLengths.length) {
+      result.lengths = fitLengths.map(({ _raw_duration_s, ...rest }) => rest);
+    }
   }
+
   const swimMissing = [];
   const swimNotes = [];
   const hasAnyStroke =
-    result.laps.some((l) => l.swim_stroke) ||
+    (result.laps || []).some((l) => l.swim_stroke) ||
     (result.lengths || []).some((l) => l.swim_stroke);
-  if (!hasAnyStroke && (result.laps.length || (result.lengths || []).length)) {
+  if (!hasAnyStroke && ((result.laps || []).length || (result.lengths || []).length)) {
     swimMissing.push("swim_stroke");
     swimNotes.push("swim_stroke not recorded by watch (FIT invalid 0xFF)");
   }
   result.data_quality = buildDataQuality(detail, {
     sport: "swimming",
     avgHr: result.avg_hr,
-    lapsCount: result.laps.length,
+    lapsCount: (result.laps || []).length,
     extraMissing: swimMissing,
     notes: swimNotes,
   });
@@ -1763,10 +2139,12 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
 }
 
 /**
- * Fetch cycling metrics (power, NP, IF, TSS, cadence, elevation, VAM, HR, laps)
+ * Fetch cycling metrics (power, NP, IF, TSS, FTP, cadence, elevation, VAM, HR, laps, 5km FIT segments)
  * for a specific activity or the latest cycling activity.
  */
-async function getActivityCyclingMetrics(activityIdInput, env) {
+async function getActivityCyclingMetrics(activityIdInput, env, detailInput = "segments") {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const detailLevel = normalizeDetailLevel(detailInput);
   let activityId =
     activityIdInput !== undefined &&
     activityIdInput !== null &&
@@ -1802,6 +2180,7 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
     if (!listItem?.activityId) {
       const errMsg = upstreamError("activity_list", list);
       return {
+        error_code: errMsg ? "UPSTREAM_ERROR" : "ACTIVITY_NOT_FOUND",
         error: errMsg
           ? `Failed to find latest cycling activity (${errMsg})`
           : "No recent cycling activity found.",
@@ -1812,8 +2191,10 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
 
   const encodedId = encodeURIComponent(activityId);
   const [detailData, splitsData] = await Promise.all([
-    fetchGarmin(`/activity-service/activity/${encodedId}`, env),
-    fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
+    fetchActivityDetailCached(encodedId, env),
+    detailLevel === "summary"
+      ? Promise.resolve(null)
+      : fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
   ]);
 
   const errors = {};
@@ -1830,6 +2211,7 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
   );
   if (activityType && !isCyclingType(activityType)) {
     return {
+      error_code: "INVALID_ACTIVITY_TYPE",
       error: `Activity ${activityId} is of type '${activityType}', not a cycling activity.`,
       activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
       activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
@@ -1844,15 +2226,18 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
       ? splits
       : [];
   let lapsSource = rawLaps.length ? "splits" : null;
+  let fitSegments = [];
+  let fitSeries = [];
+  let fitPowerCurve = {};
 
   if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
     rawLaps = detail.splitSummaries;
     lapsSource = "splitSummaries";
   }
 
-  if (!rawLaps.length) {
-    const fit = await fetchFitActivitySplits(encodedId, env);
-    if (fit.laps.length) {
+  if (detailLevel !== "summary") {
+    const fit = await fetchFitActivitySplits(encodedId, env, { includeRecords: true });
+    if (!rawLaps.length && fit.laps.length) {
       lapsSource = "fit";
       rawLaps = fit.laps.map((r, idx) => {
         const dist = r[9] !== undefined ? r[9] / 100 : null;
@@ -1877,8 +2262,13 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
           averageBikeCadence: r[17] ?? null,
         };
       });
-    } else if (fit.error) {
+    } else if (!rawLaps.length && fit.error) {
       errors.activity_fit = fit.error;
+    }
+    if (fit.records.length) {
+      fitSegments = buildFitSegments(fit.records, { segmentMeters: 5000, sport: "cycling" });
+      fitPowerCurve = computePowerCurveFromRecords(fit.records);
+      if (detailLevel === "full") fitSeries = downsampleFitRecords(fit.records, 120);
     }
   }
 
@@ -1958,20 +2348,26 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
     const v = pick(
       summary[`maxAvgPower_${sec}`],
       detail[`maxAvgPower_${sec}`],
-      listItem?.[`maxAvgPower_${sec}`]
+      listItem?.[`maxAvgPower_${sec}`],
+      fitPowerCurve[label]
     );
     if (typeof v === "number" && v > 0) powerCurve[label] = roundNum(v, 0);
   }
+
+  const ftpW = roundNum(
+    pick(summary.functionalThresholdPower, detail.functionalThresholdPower),
+    0
+  );
+  const startIso = formatIsoLocal(
+    pick(summary.startTimeLocal, detail.startTimeLocal, listItem?.startTimeLocal),
+    tz
+  );
 
   const result = {
     activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
     activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
     activity_type: activityType,
-    start_time_local: pick(
-      summary.startTimeLocal,
-      detail.startTimeLocal,
-      listItem?.startTimeLocal
-    ),
+    start_time_local: startIso,
     distance_km: distanceKm,
     moving_duration: formatDuration(movingS),
     moving_duration_s: roundNum(movingS, 1),
@@ -2002,14 +2398,14 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
         summary.maxPowerTwentyMinutes,
         summary.max20MinPower,
         detail.max20MinPower,
-        listItem?.max20MinPower
+        listItem?.max20MinPower,
+        powerCurve["20m"]
       ),
       0
     ),
-    ftp_w: roundNum(
-      pick(summary.functionalThresholdPower, detail.functionalThresholdPower),
-      0
-    ),
+    ftp_w: ftpW,
+    ftp_source: ftpW !== null ? "activity_summary" : null,
+    ftp_date: ftpW !== null ? formatDateOnly(startIso) : null,
     variability_index: vi,
     intensity_factor: roundNum(
       pick(summary.intensityFactor, detail.intensityFactor, listItem?.intensityFactor),
@@ -2095,8 +2491,14 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
       detail.trainingEffectLabel,
       listItem?.trainingEffectLabel
     ),
-    laps_source: lapsSource,
-    laps: rawLaps.map((lap, idx) => ({
+    detail_level: detailLevel,
+  };
+
+  if (Object.keys(powerCurve).length) result.power_curve_w = powerCurve;
+
+  if (detailLevel !== "summary") {
+    result.laps_source = lapsSource;
+    result.laps = rawLaps.map((lap, idx) => ({
       lap_index: pick(lap.lapIndex, idx + 1),
       distance_km: typeof lap.distance === "number" ? roundNum(lap.distance / 1000, 2) : null,
       duration_s: roundNum(lap.duration, 1),
@@ -2110,25 +2512,30 @@ async function getActivityCyclingMetrics(activityIdInput, env) {
         pick(lap.averageBikeCadence, lap.averageBikingCadenceInRevPerMinute),
         0
       ),
-    })),
-  };
+    }));
+    if (fitSegments.length) result.segments = fitSegments;
+    if (fitSeries.length) result.series = fitSeries;
+  }
 
-  if (Object.keys(powerCurve).length) result.power_curve_w = powerCurve;
   result.data_quality = buildDataQuality(detail, {
     sport: "cycling",
     avgHr: result.avg_hr,
     avgPower: result.avg_power_w,
-    lapsCount: result.laps.length,
+    lapsCount: (result.laps || []).length,
   });
   if (Object.keys(errors).length) result.errors = errors;
   return result;
 }
 
 /**
- * Fetch precise VO2 max (30-day daily trend) and latest lactate threshold metrics.
+ * Fetch precise VO2 max (30-day daily trend) and latest lactate threshold metrics (15m cache).
  */
 async function getFitnessMetrics(targetDateInput, env) {
   const endDate = resolveDate(targetDateInput, env.TIMEZONE || "Asia/Taipei");
+  const cacheKey = `fitness:${endDate}:${env.TIMEZONE || "Asia/Taipei"}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
   const startDate = shiftDate(endDate, -29);
 
   const [maxMetData, ltData] = await Promise.all([
@@ -2236,6 +2643,9 @@ async function getFitnessMetrics(targetDateInput, env) {
     vo2_max_updated_date: latestVo2 ? latestVo2.date : null,
     vo2_max_trend: vo2MaxTrend,
     lactate_threshold_hr: roundNum(ltHr, 0),
+    lactate_threshold_pace_sec_per_km: paceSecPerKm(ltSpeed, {
+      allowDecimeterScale: true,
+    }),
     lactate_threshold_pace: formatPacePerKm(ltSpeed, {
       allowDecimeterScale: true,
     }),
@@ -2244,6 +2654,7 @@ async function getFitnessMetrics(targetDateInput, env) {
   };
 
   if (Object.keys(errors).length) result.errors = errors;
+  else cacheSet(cacheKey, result, SHORT_CACHE_TTL_MS);
   return result;
 }
 
@@ -2287,11 +2698,11 @@ async function handleMcpPost(request, env) {
       } else if (toolName === "get_garmin_activities") {
         data = await getGarminActivities(args, env);
       } else if (toolName === "get_activity_running_dynamics") {
-        data = await getActivityRunningDynamics(args.activity_id, env);
+        data = await getActivityRunningDynamics(args.activity_id, env, args.detail);
       } else if (toolName === "get_activity_swimming_metrics") {
-        data = await getActivitySwimmingMetrics(args.activity_id, env);
+        data = await getActivitySwimmingMetrics(args.activity_id, env, args.detail);
       } else if (toolName === "get_activity_cycling_metrics") {
-        data = await getActivityCyclingMetrics(args.activity_id, env);
+        data = await getActivityCyclingMetrics(args.activity_id, env, args.detail);
       } else if (toolName === "get_fitness_metrics") {
         data = await getFitnessMetrics(args.target_date, env);
       } else {

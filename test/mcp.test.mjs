@@ -937,12 +937,15 @@ test("get_garmin_activities forwards start_date, end_date, activity_type, search
     const res = await worker.fetch(req, TEST_ENV);
     assert.equal(res.status, 200);
     assert.match(capturedUrl, /start=0/);
-    assert.match(capturedUrl, /limit=10/);
+    assert.match(capturedUrl, /limit=11/); // +1 lookahead for has_more
     assert.match(capturedUrl, /startDate=2026-08-30/);
     assert.match(capturedUrl, /endDate=2026-08-30/);
     assert.match(capturedUrl, /activityType=cycling/);
     const payload = JSON.parse((await res.json()).result.content[0].text);
-    assert.equal(payload[0].activity_id, 24166520247);
+    assert.equal(payload.activities[0].activity_id, 24166520247);
+    assert.equal(payload.count, 1);
+    assert.equal(payload.has_more, false);
+    assert.equal(payload.next_offset, null);
   } finally {
     globalThis.fetch = originalFetch;
   }
