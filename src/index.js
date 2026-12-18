@@ -69,6 +69,21 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "get_activity_cycling_metrics",
+    description:
+      "Read-only query of cycling metrics (distance, moving/elapsed time, speed, elevation gain, VAM, avg/normalized/max power, VI, IF, TSS, L/R balance, power curve, cadence, HR, training effect, exercise load, and laps) for a Garmin cycling activity. Automatically fetches the latest cycling activity if activity_id is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        activity_id: {
+          type: "string",
+          description:
+            "Garmin activity ID (optional; if omitted, automatically fetches the latest cycling activity).",
+        },
+      },
+    },
+  },
+  {
     name: "get_fitness_metrics",
     description:
       "Read-only query of Garmin fitness metrics: precise VO2 max with 30-day daily trend, latest lactate threshold heart rate, lactate threshold pace (M'SS\"/km), and updated date.",
@@ -1607,6 +1622,353 @@ async function getActivitySwimmingMetrics(activityIdInput, env) {
 }
 
 /**
+ * Fetch cycling metrics (power, NP, IF, TSS, cadence, elevation, VAM, HR, laps)
+ * for a specific activity or the latest cycling activity.
+ */
+async function getActivityCyclingMetrics(activityIdInput, env) {
+  let activityId =
+    activityIdInput !== undefined &&
+    activityIdInput !== null &&
+    String(activityIdInput).trim() !== ""
+      ? String(activityIdInput).trim()
+      : null;
+
+  const isCyclingType = (typeKey) => {
+    const t = String(typeKey || "").toLowerCase();
+    return t.includes("cycl") || t.includes("bik") || t.includes("ride");
+  };
+
+  let listItem = null;
+  if (!activityId) {
+    let list = await fetchGarmin(
+      "/activitylist-service/activities/search/activities?start=0&limit=1&activityType=cycling",
+      env
+    );
+    listItem = Array.isArray(list) ? list[0] : null;
+
+    if (!listItem) {
+      const fallbackList = await fetchGarmin(
+        "/activitylist-service/activities/search/activities?start=0&limit=20",
+        env
+      );
+      if (Array.isArray(fallbackList)) {
+        listItem = fallbackList.find((act) => isCyclingType(act.activityType?.typeKey));
+      } else if (fallbackList?.__upstreamError && !list?.__upstreamError) {
+        list = fallbackList;
+      }
+    }
+
+    if (!listItem?.activityId) {
+      const errMsg = upstreamError("activity_list", list);
+      return {
+        error: errMsg
+          ? `Failed to find latest cycling activity (${errMsg})`
+          : "No recent cycling activity found.",
+      };
+    }
+    activityId = String(listItem.activityId);
+  }
+
+  const encodedId = encodeURIComponent(activityId);
+  const [detailData, splitsData] = await Promise.all([
+    fetchGarmin(`/activity-service/activity/${encodedId}`, env),
+    fetchGarmin(`/activity-service/activity/${encodedId}/splits`, env),
+  ]);
+
+  const errors = {};
+  const detailErr = upstreamError("activity_detail", detailData);
+  if (detailErr) errors.activity_detail = detailErr;
+
+  const ok = (r) => (r?.__upstreamError ? null : r);
+  const detail = ok(detailData) || {};
+  const summary = detail.summaryDTO || detail;
+  const activityType = pick(
+    detail.activityTypeDTO?.typeKey,
+    detail.activityType?.typeKey,
+    listItem?.activityType?.typeKey
+  );
+  if (activityType && !isCyclingType(activityType)) {
+    return {
+      error: `Activity ${activityId} is of type '${activityType}', not a cycling activity.`,
+      activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
+      activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
+      activity_type: activityType,
+    };
+  }
+
+  const splits = ok(splitsData);
+  let rawLaps = Array.isArray(splits?.lapDTOs)
+    ? splits.lapDTOs
+    : Array.isArray(splits)
+      ? splits
+      : [];
+  let lapsSource = rawLaps.length ? "splits" : null;
+
+  if (!rawLaps.length && Array.isArray(detail.splitSummaries) && detail.splitSummaries.length) {
+    rawLaps = detail.splitSummaries;
+    lapsSource = "splitSummaries";
+  }
+
+  if (!rawLaps.length) {
+    const fit = await fetchFitActivitySplits(encodedId, env);
+    if (fit.laps.length) {
+      lapsSource = "fit";
+      rawLaps = fit.laps.map((r, idx) => {
+        const dist = r[9] !== undefined ? r[9] / 100 : null;
+        const dur = r[8] !== undefined ? r[8] / 1000 : r[7] !== undefined ? r[7] / 1000 : null;
+        const spd =
+          r[110] !== undefined
+            ? r[110] / 1000
+            : r[13] !== undefined
+              ? r[13] / 1000
+              : dist && dur
+                ? dist / dur
+                : null;
+        return {
+          lapIndex: idx + 1,
+          distance: dist,
+          duration: dur,
+          averageSpeed: spd,
+          elevationGain: r[21] ?? null,
+          averagePower: r[19] ?? null,
+          normalizedPower: r[33] ?? null,
+          averageHR: r[15] ?? null,
+          averageBikeCadence: r[17] ?? null,
+        };
+      });
+    } else if (fit.error) {
+      errors.activity_fit = fit.error;
+    }
+  }
+
+  const distanceM = pick(summary.distance, detail.distance, listItem?.distance);
+  const distanceKm = typeof distanceM === "number" ? roundNum(distanceM / 1000, 2) : null;
+  const movingS = pick(
+    summary.movingDuration,
+    summary.duration,
+    detail.movingDuration,
+    detail.duration,
+    listItem?.movingDuration,
+    listItem?.duration
+  );
+  const elapsedS = pick(
+    summary.elapsedDuration,
+    summary.duration,
+    detail.elapsedDuration,
+    listItem?.elapsedDuration
+  );
+  const restS =
+    typeof elapsedS === "number" && typeof movingS === "number" && elapsedS >= movingS
+      ? roundNum(elapsedS - movingS, 1)
+      : null;
+
+  const avgSpeedMps = pick(summary.averageSpeed, detail.averageSpeed, listItem?.averageSpeed);
+  const maxSpeedMps = pick(summary.maxSpeed, detail.maxSpeed, listItem?.maxSpeed);
+  const movingAvgSpeedKmh =
+    typeof distanceM === "number" && typeof movingS === "number" && movingS > 0
+      ? roundNum((distanceM / movingS) * 3.6, 2)
+      : null;
+
+  const elevGain = pick(summary.elevationGain, detail.elevationGain, listItem?.elevationGain);
+  const elevLoss = pick(summary.elevationLoss, detail.elevationLoss, listItem?.elevationLoss);
+  const vam =
+    typeof elevGain === "number" && typeof movingS === "number" && movingS > 0
+      ? roundNum(elevGain / (movingS / 3600), 0)
+      : null;
+
+  const avgPower = pick(
+    summary.averagePower,
+    summary.avgPower,
+    detail.avgPower,
+    listItem?.avgPower
+  );
+  const normPower = pick(
+    summary.normalizedPower,
+    summary.normPower,
+    detail.normPower,
+    listItem?.normPower
+  );
+  const vi =
+    typeof normPower === "number" && typeof avgPower === "number" && avgPower > 0
+      ? roundNum(normPower / avgPower, 2)
+      : null;
+
+  const leftBal = pick(
+    summary.leftBalance,
+    summary.avgLeftBalance,
+    detail.avgLeftBalance,
+    listItem?.avgLeftBalance
+  );
+  const rightBal =
+    typeof leftBal === "number" && leftBal > 0 && leftBal < 100
+      ? roundNum(100 - leftBal, 2)
+      : null;
+
+  const powerCurve = {};
+  for (const [sec, label] of [
+    [5, "5s"],
+    [60, "1m"],
+    [300, "5m"],
+    [1200, "20m"],
+    [3600, "1h"],
+    [7200, "2h"],
+    [18000, "5h"],
+  ]) {
+    const v = pick(
+      summary[`maxAvgPower_${sec}`],
+      detail[`maxAvgPower_${sec}`],
+      listItem?.[`maxAvgPower_${sec}`]
+    );
+    if (typeof v === "number" && v > 0) powerCurve[label] = roundNum(v, 0);
+  }
+
+  const result = {
+    activity_id: pick(detail.activityId, listItem?.activityId, Number(activityId) || activityId),
+    activity_name: pick(detail.activityName, summary.activityName, listItem?.activityName),
+    activity_type: activityType,
+    start_time_local: pick(
+      summary.startTimeLocal,
+      detail.startTimeLocal,
+      listItem?.startTimeLocal
+    ),
+    distance_km: distanceKm,
+    moving_duration: formatDuration(movingS),
+    moving_duration_s: roundNum(movingS, 1),
+    elapsed_duration: formatDuration(elapsedS),
+    rest_duration_s: restS,
+    avg_speed_kmh: typeof avgSpeedMps === "number" ? roundNum(avgSpeedMps * 3.6, 2) : null,
+    moving_avg_speed_kmh: movingAvgSpeedKmh,
+    max_speed_kmh: typeof maxSpeedMps === "number" ? roundNum(maxSpeedMps * 3.6, 1) : null,
+    elevation_gain_m: roundNum(elevGain, 0),
+    elevation_loss_m: roundNum(elevLoss, 0),
+    min_elevation_m: roundNum(
+      pick(summary.minElevation, detail.minElevation, listItem?.minElevation),
+      0
+    ),
+    max_elevation_m: roundNum(
+      pick(summary.maxElevation, detail.maxElevation, listItem?.maxElevation),
+      0
+    ),
+    vam_m_per_h: vam,
+    avg_power_w: roundNum(avgPower, 0),
+    normalized_power_w: roundNum(normPower, 0),
+    max_power_w: roundNum(
+      pick(summary.maxPower, detail.maxPower, listItem?.maxPower),
+      0
+    ),
+    max_20min_power_w: roundNum(
+      pick(summary.max20MinPower, detail.max20MinPower, listItem?.max20MinPower),
+      0
+    ),
+    variability_index: vi,
+    intensity_factor: roundNum(
+      pick(summary.intensityFactor, detail.intensityFactor, listItem?.intensityFactor),
+      3
+    ),
+    tss: roundNum(
+      pick(
+        summary.trainingStressScore,
+        detail.trainingStressScore,
+        listItem?.trainingStressScore
+      ),
+      1
+    ),
+    left_balance_pct: roundNum(leftBal, 2),
+    right_balance_pct: rightBal,
+    avg_cadence_rpm: roundNum(
+      pick(
+        summary.averageBikeCadence,
+        detail.averageBikingCadenceInRevPerMinute,
+        listItem?.averageBikingCadenceInRevPerMinute
+      ),
+      0
+    ),
+    max_cadence_rpm: roundNum(
+      pick(
+        summary.maxBikeCadence,
+        detail.maxBikingCadenceInRevPerMinute,
+        listItem?.maxBikingCadenceInRevPerMinute
+      ),
+      0
+    ),
+    avg_hr: roundNum(pick(summary.averageHR, detail.averageHR, listItem?.averageHR), 1),
+    max_hr: roundNum(pick(summary.maxHR, detail.maxHR, listItem?.maxHR), 1),
+    avg_respiration_rate: roundNum(
+      pick(
+        summary.averageRespirationRate,
+        summary.avgRespirationRate,
+        detail.avgRespirationRate,
+        listItem?.avgRespirationRate
+      ),
+      1
+    ),
+    calories: roundNum(pick(summary.calories, detail.calories, listItem?.calories), 0),
+    water_estimated_ml: roundNum(
+      pick(summary.waterEstimated, detail.waterEstimated, listItem?.waterEstimated),
+      0
+    ),
+    min_temp_c: roundNum(
+      pick(summary.minTemperature, detail.minTemperature, listItem?.minTemperature),
+      0
+    ),
+    max_temp_c: roundNum(
+      pick(summary.maxTemperature, detail.maxTemperature, listItem?.maxTemperature),
+      0
+    ),
+    aerobic_te: roundNum(
+      pick(
+        summary.trainingEffect,
+        summary.aerobicTrainingEffect,
+        detail.aerobicTrainingEffect,
+        listItem?.aerobicTrainingEffect
+      ),
+      1
+    ),
+    anaerobic_te: roundNum(
+      pick(
+        summary.anaerobicTrainingEffect,
+        detail.anaerobicTrainingEffect,
+        listItem?.anaerobicTrainingEffect
+      ),
+      1
+    ),
+    exercise_load: roundNum(
+      pick(
+        summary.activityTrainingLoad,
+        detail.activityTrainingLoad,
+        listItem?.activityTrainingLoad
+      ),
+      1
+    ),
+    training_effect_label: pick(
+      summary.trainingEffectLabel,
+      detail.trainingEffectLabel,
+      listItem?.trainingEffectLabel
+    ),
+    laps_source: lapsSource,
+    laps: rawLaps.map((lap, idx) => ({
+      lap_index: pick(lap.lapIndex, idx + 1),
+      distance_km: typeof lap.distance === "number" ? roundNum(lap.distance / 1000, 2) : null,
+      duration_s: roundNum(lap.duration, 1),
+      avg_speed_kmh:
+        typeof lap.averageSpeed === "number" ? roundNum(lap.averageSpeed * 3.6, 2) : null,
+      elevation_gain_m: roundNum(lap.elevationGain, 0),
+      avg_power_w: roundNum(pick(lap.averagePower, lap.avgPower), 0),
+      normalized_power_w: roundNum(pick(lap.normalizedPower, lap.normPower), 0),
+      avg_hr: roundNum(lap.averageHR, 1),
+      avg_cadence_rpm: roundNum(
+        pick(lap.averageBikeCadence, lap.averageBikingCadenceInRevPerMinute),
+        0
+      ),
+    })),
+  };
+
+  if (Object.keys(powerCurve).length) result.power_curve_w = powerCurve;
+  if (Object.keys(errors).length) result.errors = errors;
+  return result;
+}
+
+/**
  * Fetch precise VO2 max (30-day daily trend) and latest lactate threshold metrics.
  */
 async function getFitnessMetrics(targetDateInput, env) {
@@ -1772,6 +2134,8 @@ async function handleMcpPost(request, env) {
         data = await getActivityRunningDynamics(args.activity_id, env);
       } else if (toolName === "get_activity_swimming_metrics") {
         data = await getActivitySwimmingMetrics(args.activity_id, env);
+      } else if (toolName === "get_activity_cycling_metrics") {
+        data = await getActivityCyclingMetrics(args.activity_id, env);
       } else if (toolName === "get_fitness_metrics") {
         data = await getFitnessMetrics(args.target_date, env);
       } else {

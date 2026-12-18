@@ -51,6 +51,7 @@ test("handles MCP tools/list via ?token= query param", async () => {
     "get_garmin_activities",
     "get_activity_running_dynamics",
     "get_activity_swimming_metrics",
+    "get_activity_cycling_metrics",
     "get_fitness_metrics",
   ]);
 });
@@ -323,7 +324,7 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     );
   res = await callList(tokens.access_token);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).result.tools.length, 5);
+  assert.equal((await res.json()).result.tools.length, 6);
 
   // refresh token must NOT work as access token
   assert.equal((await callList(tokens.refresh_token)).status, 401);
@@ -777,6 +778,105 @@ test("handles tools/call get_activity_swimming_metrics (auto latest swim)", asyn
     assert.equal(badRpc.result.isError, true);
     const badPayload = JSON.parse(badRpc.result.content[0].text);
     assert.match(badPayload.error, /not a swimming activity/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handles tools/call get_activity_cycling_metrics and rejects non-cycling", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("activityType=cycling")) {
+      return new Response(
+        JSON.stringify([
+          {
+            activityId: 24166520247,
+            activityName: "埔里鎮 騎乘",
+            activityType: { typeKey: "cycling" },
+            maxAvgPower_1200: 162,
+            maxAvgPower_3600: 153,
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith("/activity-service/activity/24166520247")) {
+      return new Response(
+        JSON.stringify({
+          activityId: 24166520247,
+          activityName: "埔里鎮 騎乘",
+          activityTypeDTO: { typeKey: "cycling" },
+          summaryDTO: {
+            startTimeLocal: "2026-08-30T04:32:15.0",
+            distance: 53580.56,
+            duration: 20351.83,
+            movingDuration: 19277,
+            elapsedDuration: 20351.83,
+            averageSpeed: 2.633,
+            maxSpeed: 13.707,
+            elevationGain: 2914.78,
+            elevationLoss: 65,
+            minElevation: 491.2,
+            maxElevation: 3341.8,
+            averagePower: 120,
+            normalizedPower: 136,
+            maxPower: 392,
+            max20MinPower: 162.3,
+            intensityFactor: 0.721,
+            trainingStressScore: 293.7,
+            leftBalance: 51.33,
+            averageBikeCadence: 57,
+            maxBikeCadence: 117,
+            averageHR: 144,
+            maxHR: 189,
+            calories: 2874,
+            trainingEffect: 5.0,
+            anaerobicTrainingEffect: 2.1,
+            activityTrainingLoad: 413.9,
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 14,
+          method: "tools/call",
+          params: { name: "get_activity_cycling_metrics", arguments: {} },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    const payload = JSON.parse(rpc.result.content[0].text);
+    assert.equal(payload.activity_id, 24166520247);
+    assert.equal(payload.distance_km, 53.58);
+    assert.equal(payload.moving_duration, "5:21:17");
+    assert.equal(payload.elevation_gain_m, 2915);
+    assert.equal(payload.vam_m_per_h, 544);
+    assert.equal(payload.avg_power_w, 120);
+    assert.equal(payload.normalized_power_w, 136);
+    assert.equal(payload.variability_index, 1.13);
+    assert.equal(payload.intensity_factor, 0.721);
+    assert.equal(payload.tss, 293.7);
+    assert.equal(payload.left_balance_pct, 51.33);
+    assert.equal(payload.right_balance_pct, 48.67);
+    assert.equal(payload.avg_cadence_rpm, 57);
+    assert.equal(payload.power_curve_w["20m"], 162);
   } finally {
     globalThis.fetch = originalFetch;
   }
