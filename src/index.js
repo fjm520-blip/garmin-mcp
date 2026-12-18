@@ -649,7 +649,22 @@ async function fetchGarmin(path, env) {
     }
     return { __upstreamError: true, status: resp.status, detail };
   }
-  return resp.json();
+  if (resp.status === 204 || resp.status === 205) {
+    return null;
+  }
+  const text = await resp.text();
+  if (!text.trim()) {
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    return {
+      __upstreamError: true,
+      status: resp.status,
+      detail: `Invalid JSON response (${err.message}): ${text.slice(0, 200)}`,
+    };
+  }
 }
 
 /**

@@ -950,3 +950,48 @@ test("get_garmin_activities forwards start_date, end_date, activity_type, search
     globalThis.fetch = originalFetch;
   }
 });
+
+test("get_garmin_health handles HTTP 204 / empty JSON body gracefully", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("/v2/dailysummaries")) {
+      return new Response(
+        JSON.stringify([{ heartRate: { restingValue: 52 }, bodyBattery: { latestValue: 88 } }]),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/dailySleep")) return new Response(null, { status: 204 });
+    if (u.includes("/hrv-service/hrv/")) return new Response("", { status: 200 });
+    return new Response("Not Found", { status: 404 });
+  };
+  try {
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 16,
+          method: "tools/call",
+          params: { name: "get_garmin_health", arguments: { date: "2026-12-19" } },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    assert.equal(rpc.result.isError, undefined);
+    const payload = JSON.parse(rpc.result.content[0].text);
+    assert.equal(payload.resting_heart_rate, 52);
+    assert.equal(payload.body_battery_latest, 88);
+    assert.equal(payload.sleep_hours, null);
+    assert.equal(payload.hrv_last_night_avg, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
