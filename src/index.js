@@ -4,6 +4,7 @@
  */
 
 const GARMIN_BASE_URL = "https://personal.connectapi.garmin.com";
+const INTERVALS_BASE_URL = "https://intervals.icu/api/v1";
 const TOKEN_TTL_MS = 5.5 * 60 * 60 * 1000; // Refresh slightly before 6h expiry
 const ACTIVITY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Completed activities & FIT parses are immutable
 const SHORT_CACHE_TTL_MS = 15 * 60 * 1000; // Health & fitness metrics short cache (15m)
@@ -158,6 +159,116 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Target end date in YYYY-MM-DD, or 'today' / 'yesterday' (defaults to today in configured timezone).",
+        },
+      },
+    },
+  },
+  {
+    name: "create_running_workout",
+    description:
+      "Create a structured running workout (via Intervals.icu API, auto-synced to Garmin Connect) with HR/pace targets, repeat intervals, time/distance end conditions, optional scheduling, dry_run preview, idempotency_key dedup, and post-create read-back verification.",
+    inputSchema: {
+      type: "object",
+      required: ["name"],
+      properties: {
+        name: {
+          type: "string",
+          description: "Workout name, e.g. '週二閾值間歇 5x1km'.",
+        },
+        description: {
+          type: "string",
+          description:
+            "Optional workout notes or raw Intervals.icu workout text (used when steps array is omitted).",
+        },
+        steps: {
+          type: "array",
+          description:
+            "Structured workout steps. Each item is either a normal step ({ type: 'warmup'|'active'|'recovery'|'rest'|'cooldown', duration_sec or distance_m, target_type: 'none'|'hr_zone'|'hr_bpm'|'hr_pct'|'pace_zone'|'pace_per_km'|'pace_pct', target_value or target_low/target_high, note }) or a repeat block ({ type: 'repeat', repeat_count: 5, steps: [...] }).",
+          items: { type: "object" },
+        },
+        schedule_date: {
+          type: "string",
+          description:
+            "Optional local date (YYYY-MM-DD, 'today', or 'yesterday') to schedule onto the calendar immediately (auto-syncs to Garmin). If omitted, saves to the workout library.",
+        },
+        idempotency_key: {
+          type: "string",
+          description:
+            "Optional unique key for deduplication (mapped to external_id). Re-calling with the same key updates/reuses instead of duplicating.",
+        },
+        dry_run: {
+          type: "boolean",
+          description:
+            "If true, validates steps and returns the rendered workout payload without writing to Intervals.icu.",
+        },
+      },
+    },
+  },
+  {
+    name: "schedule_workout",
+    description:
+      "Schedule an existing Intervals.icu workout (by library workout_id or existing event_id) onto a target date (auto-syncs to Garmin Connect). Supports dry_run, idempotency_key dedup, and read-back verification.",
+    inputSchema: {
+      type: "object",
+      required: ["workout_id", "target_date"],
+      properties: {
+        workout_id: {
+          type: "string",
+          description: "Existing workout ID (library workout ID or calendar event ID).",
+        },
+        target_date: {
+          type: "string",
+          description: "Target date in YYYY-MM-DD, 'today', or 'yesterday'.",
+        },
+        idempotency_key: {
+          type: "string",
+          description: "Optional unique key for deduplication (external_id).",
+        },
+        dry_run: {
+          type: "boolean",
+          description: "If true, previews the schedule payload without writing.",
+        },
+      },
+    },
+  },
+  {
+    name: "list_scheduled_workouts",
+    description:
+      "List scheduled workouts on the Intervals.icu / Garmin synced calendar for a date range to avoid duplicate scheduling.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        start_date: {
+          type: "string",
+          description: "Range start date (YYYY-MM-DD, default 'today').",
+        },
+        end_date: {
+          type: "string",
+          description: "Range end date (YYYY-MM-DD, default start_date + 14 days).",
+        },
+        sport_type: {
+          type: "string",
+          description: "Optional sport filter, e.g. 'Run', 'Ride', 'Swim' (or 'running', 'cycling', 'swimming').",
+        },
+      },
+    },
+  },
+  {
+    name: "get_workout",
+    description:
+      "Read back a scheduled calendar workout or library workout by ID from Intervals.icu to verify how it was saved and parsed.",
+    inputSchema: {
+      type: "object",
+      required: ["workout_id"],
+      properties: {
+        workout_id: {
+          type: "string",
+          description: "Intervals.icu calendar event ID or library workout ID.",
+        },
+        source: {
+          type: "string",
+          enum: ["auto", "event", "library"],
+          description: "Where to look up the ID ('auto' tries calendar event first, then library).",
         },
       },
     },
@@ -369,7 +480,7 @@ function protectedResourceMetadata(origin) {
     resource: `${origin}/mcp`,
     authorization_servers: [origin],
     bearer_methods_supported: ["header"],
-    scopes_supported: ["garmin:read"],
+    scopes_supported: ["garmin:read", "workouts:write"],
   });
 }
 
@@ -379,7 +490,7 @@ function authorizationServerMetadata(origin) {
     authorization_endpoint: `${origin}/authorize`,
     token_endpoint: `${origin}/token`,
     registration_endpoint: `${origin}/register`,
-    scopes_supported: ["garmin:read"],
+    scopes_supported: ["garmin:read", "workouts:write"],
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
@@ -2810,6 +2921,512 @@ async function getFitnessMetrics(targetDateInput, env) {
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Intervals.icu Workout Builder & Scheduling (auto-syncs to Garmin Connect)
+// ---------------------------------------------------------------------------
+
+/** Call the Intervals.icu REST API using Basic auth (API_KEY:<INTERVALS_ICU_API_KEY>). */
+async function fetchIntervals(path, env, { method = "GET", body } = {}) {
+  const apiKey = (env.INTERVALS_ICU_API_KEY || "").trim();
+  if (!apiKey) {
+    return {
+      __upstreamError: true,
+      status: 500,
+      error_code: "MISSING_INTERVALS_API_KEY",
+      detail:
+        "INTERVALS_ICU_API_KEY secret is not configured in Cloudflare Workers. Create one at https://intervals.icu/settings (Developer Settings -> API Key).",
+    };
+  }
+  const athleteId = (env.INTERVALS_ICU_ATHLETE_ID || "0").trim() || "0";
+  const resolvedPath = path.replace("{athlete}", encodeURIComponent(athleteId));
+  const auth = btoa(`API_KEY:${apiKey}`);
+  const headers = {
+    Authorization: `Basic ${auth}`,
+    Accept: "application/json",
+  };
+  const init = { method, headers };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+
+  const resp = await fetch(`${INTERVALS_BASE_URL}${resolvedPath}`, init);
+  if (!resp.ok) {
+    let detail = "";
+    try {
+      detail = (await resp.text()).slice(0, 300);
+    } catch {
+      // ignore
+    }
+    return { __upstreamError: true, status: resp.status, detail };
+  }
+  if (resp.status === 204 || resp.status === 205) return null;
+  const text = await resp.text();
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    return {
+      __upstreamError: true,
+      status: resp.status,
+      detail: `Invalid JSON response (${err.message}): ${text.slice(0, 200)}`,
+    };
+  }
+}
+
+/** Normalize sport filter to Intervals.icu event.type ('Run' | 'Ride' | 'Swim' | ...). */
+function normalizeIntervalsSport(input) {
+  const t = String(input || "").trim().toLowerCase();
+  if (!t) return null;
+  if (t.includes("run")) return "Run";
+  if (t.includes("cycl") || t.includes("bik") || t.includes("ride")) return "Ride";
+  if (t.includes("swim")) return "Swim";
+  return input.trim();
+}
+
+/** Format a single structured running step into Intervals.icu workout builder syntax. */
+function renderIntervalsStepLine(step, pathLabel) {
+  if (!step || typeof step !== "object") {
+    return { error: `${pathLabel}: step must be an object` };
+  }
+  const hasDur = typeof step.duration_sec === "number" && step.duration_sec > 0;
+  const hasDist = typeof step.distance_m === "number" && step.distance_m > 0;
+  if (!hasDur && !hasDist) {
+    return { error: `${pathLabel}: requires positive duration_sec or distance_m` };
+  }
+
+  let endToken;
+  if (hasDist) {
+    if (step.distance_m >= 1000 && step.distance_m % 100 === 0) {
+      endToken = `${Number((step.distance_m / 1000).toFixed(2))}km`;
+    } else {
+      endToken = `${Math.round(step.distance_m)}mtr`;
+    }
+  } else {
+    const sec = Math.round(step.duration_sec);
+    if (sec >= 60 && sec % 60 === 0) endToken = `${sec / 60}m`;
+    else if (sec >= 60) endToken = `${Math.floor(sec / 60)}m${sec % 60}s`;
+    else endToken = `${sec}s`;
+  }
+
+  const targetType = String(step.target_type || "none").trim().toLowerCase();
+  let targetToken = "";
+  const fmtPace = (v) => {
+    if (typeof v === "number" && v > 0) {
+      const m = Math.floor(Math.round(v) / 60);
+      const s = Math.round(v) % 60;
+      return `${m}:${String(s).padStart(2, "0")}`;
+    }
+    return String(v || "").trim().replace(/'/g, ":").replace(/"/g, "").replace(/\/km$/i, "");
+  };
+
+  if (targetType === "hr_zone") {
+    const z = String(step.target_value ?? "").trim().toUpperCase();
+    if (!z) return { error: `${pathLabel}: hr_zone requires target_value (e.g. 'Z2')` };
+    targetToken = `${z.startsWith("Z") ? z : `Z${z}`} HR`;
+  } else if (targetType === "hr_bpm") {
+    if (typeof step.target_low === "number" && typeof step.target_high === "number") {
+      targetToken = `${Math.round(step.target_low)}-${Math.round(step.target_high)}bpm HR`;
+    } else if (typeof step.target_value === "number") {
+      targetToken = `${Math.round(step.target_value)}bpm HR`;
+    } else {
+      return { error: `${pathLabel}: hr_bpm requires target_low/target_high or target_value` };
+    }
+  } else if (targetType === "hr_pct") {
+    if (typeof step.target_low === "number" && typeof step.target_high === "number") {
+      targetToken = `${Math.round(step.target_low)}-${Math.round(step.target_high)}% HR`;
+    } else if (typeof step.target_value === "number") {
+      targetToken = `${Math.round(step.target_value)}% HR`;
+    } else {
+      return { error: `${pathLabel}: hr_pct requires target_low/target_high or target_value` };
+    }
+  } else if (targetType === "pace_zone") {
+    const z = String(step.target_value ?? "").trim().toUpperCase();
+    if (!z) return { error: `${pathLabel}: pace_zone requires target_value (e.g. 'Z2')` };
+    targetToken = `${z.startsWith("Z") ? z : `Z${z}`} Pace`;
+  } else if (targetType === "pace_per_km") {
+    if (step.target_low !== undefined && step.target_high !== undefined) {
+      targetToken = `${fmtPace(step.target_low)}-${fmtPace(step.target_high)}/km Pace`;
+    } else if (step.target_value !== undefined) {
+      targetToken = `${fmtPace(step.target_value)}/km Pace`;
+    } else {
+      return { error: `${pathLabel}: pace_per_km requires target_low/target_high or target_value (e.g. '4:30')` };
+    }
+  } else if (targetType === "pace_pct") {
+    if (typeof step.target_low === "number" && typeof step.target_high === "number") {
+      targetToken = `${Math.round(step.target_low)}-${Math.round(step.target_high)}% Pace`;
+    } else if (typeof step.target_value === "number") {
+      targetToken = `${Math.round(step.target_value)}% Pace`;
+    } else {
+      return { error: `${pathLabel}: pace_pct requires target_low/target_high or target_value` };
+    }
+  } else if (targetType !== "none") {
+    return { error: `${pathLabel}: unsupported target_type '${targetType}'` };
+  }
+
+  const label = step.note ? `${String(step.note).trim()} ` : "";
+  const parts = [endToken, targetToken].filter(Boolean).join(" ");
+  return { line: `- ${label}${parts}` };
+}
+
+/** Compile structured workout steps array into Intervals.icu workout builder text. */
+function compileRunningWorkoutText(steps, notes = "") {
+  if (!Array.isArray(steps) || !steps.length) {
+    const raw = String(notes || "").trim();
+    if (!raw) return { error: "Provide either a non-empty steps array or description workout text." };
+    return { text: raw };
+  }
+
+  const blocks = [];
+  let currentHeader = null;
+  let currentLines = [];
+
+  const flush = () => {
+    if (currentLines.length) {
+      blocks.push((currentHeader ? `${currentHeader}\n` : "") + currentLines.join("\n"));
+      currentHeader = null;
+      currentLines = [];
+    }
+  };
+
+  const sectionLabel = (type) => {
+    const t = String(type || "active").toLowerCase();
+    if (t === "warmup") return "Warmup";
+    if (t === "cooldown") return "Cooldown";
+    return "Main Set";
+  };
+
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    const t = String(s?.type || "active").toLowerCase();
+    if (t === "repeat") {
+      flush();
+      const count = Number(s.repeat_count);
+      if (!Number.isInteger(count) || count < 2 || count > 50) {
+        return { error: `steps[${i}]: repeat_count must be an integer between 2 and 50` };
+      }
+      if (!Array.isArray(s.steps) || !s.steps.length) {
+        return { error: `steps[${i}]: repeat block requires a non-empty steps array` };
+      }
+      const repLines = [];
+      for (let j = 0; j < s.steps.length; j++) {
+        const r = renderIntervalsStepLine(s.steps[j], `steps[${i}].steps[${j}]`);
+        if (r.error) return r;
+        repLines.push(r.line);
+      }
+      const title = s.note ? `${String(s.note).trim()} ${count}x` : `Main Set ${count}x`;
+      blocks.push(`${title}\n${repLines.join("\n")}`);
+    } else {
+      const hdr = sectionLabel(t);
+      if (currentHeader !== hdr) {
+        flush();
+        currentHeader = hdr;
+      }
+      const r = renderIntervalsStepLine(s, `steps[${i}]`);
+      if (r.error) return r;
+      currentLines.push(r.line);
+    }
+  }
+  flush();
+
+  const headerNote = String(notes || "").trim();
+  const body = blocks.join("\n\n");
+  return { text: headerNote ? `${headerNote}\n\n${body}` : body };
+}
+
+function summarizeIntervalsWorkout(ev, tz) {
+  if (!ev || typeof ev !== "object") return null;
+  return {
+    workout_id: ev.id ?? null,
+    external_id: ev.external_id ?? null,
+    name: ev.name ?? null,
+    type: ev.type ?? null,
+    category: ev.category ?? null,
+    start_date_local: ev.start_date_local ? formatIsoLocal(ev.start_date_local, tz) : null,
+    moving_time_s: ev.moving_time ?? null,
+    distance_m: ev.distance ?? null,
+    icu_training_load: ev.icu_training_load ?? null,
+    description: ev.description ?? null,
+    parsed_steps_count: Array.isArray(ev.workout_doc?.steps) ? ev.workout_doc.steps.length : null,
+  };
+}
+
+/**
+ * Create a structured running workout (optionally scheduled on a date) with dry_run,
+ * idempotency_key dedup, and post-create read-back verification.
+ */
+async function createRunningWorkout(args, env) {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const name = String(args?.name || "").trim();
+  if (!name) {
+    return { error_code: "INVALID_ARGUMENT", error: "name is required." };
+  }
+  const compiled = compileRunningWorkoutText(args.steps, args.description);
+  if (compiled.error) {
+    return { error_code: "INVALID_WORKOUT_STEPS", error: compiled.error };
+  }
+
+  const scheduleDate = args.schedule_date ? resolveDate(String(args.schedule_date), tz) : null;
+  const idempotencyKey = args.idempotency_key ? String(args.idempotency_key).trim() : null;
+  const dryRun = Boolean(args.dry_run);
+
+  const payload = scheduleDate
+    ? {
+        category: "WORKOUT",
+        type: "Run",
+        name,
+        start_date_local: `${scheduleDate}T00:00:00`,
+        description: compiled.text,
+        ...(idempotencyKey ? { external_id: idempotencyKey } : {}),
+      }
+    : {
+        type: "Run",
+        name,
+        description: compiled.text,
+      };
+
+  if (dryRun) {
+    return {
+      dry_run: true,
+      target: scheduleDate ? "calendar_event" : "workout_library",
+      payload,
+      rendered_description: compiled.text,
+      note: "Dry run only; nothing was written to Intervals.icu.",
+    };
+  }
+
+  // Deduplication check when scheduling with idempotency_key
+  if (scheduleDate && idempotencyKey) {
+    const existing = await fetchIntervals(
+      `/athlete/{athlete}/events?oldest=${scheduleDate}&newest=${scheduleDate}&category=WORKOUT`,
+      env
+    );
+    if (Array.isArray(existing)) {
+      const dup = existing.find((e) => e.external_id === idempotencyKey);
+      if (dup) {
+        return {
+          status: "already_exists",
+          deduplicated: true,
+          verified: true,
+          workout: summarizeIntervalsWorkout(dup, tz),
+        };
+      }
+    }
+  }
+
+  let created;
+  if (scheduleDate) {
+    const bulk = await fetchIntervals("/athlete/{athlete}/events/bulk?upsert=true", env, {
+      method: "POST",
+      body: [payload],
+    });
+    if (bulk?.__upstreamError) {
+      return {
+        error_code: bulk.error_code || "UPSTREAM_ERROR",
+        error: upstreamError("intervals_create_event", bulk),
+      };
+    }
+    created = Array.isArray(bulk) ? bulk[0] : bulk;
+  } else {
+    created = await fetchIntervals("/athlete/{athlete}/workouts", env, {
+      method: "POST",
+      body: payload,
+    });
+    if (created?.__upstreamError) {
+      return {
+        error_code: created.error_code || "UPSTREAM_ERROR",
+        error: upstreamError("intervals_create_workout", created),
+      };
+    }
+  }
+
+  // Post-create read-back verification
+  const savedId = created?.id;
+  let verified = false;
+  let readback = created;
+  if (savedId !== undefined && savedId !== null) {
+    const verifyPath = scheduleDate
+      ? `/athlete/{athlete}/events/${encodeURIComponent(savedId)}`
+      : `/athlete/{athlete}/workouts/${encodeURIComponent(savedId)}`;
+    const rb = await fetchIntervals(verifyPath, env);
+    if (rb && !rb.__upstreamError && rb.id === savedId) {
+      verified = true;
+      readback = rb;
+    }
+  }
+
+  return {
+    status: scheduleDate ? "created_and_scheduled" : "created_in_library",
+    deduplicated: false,
+    verified,
+    garmin_sync_note: scheduleDate
+      ? "Saved to Intervals.icu calendar; Garmin Connect will auto-sync if Garmin Calendar sync is enabled in Intervals.icu Settings."
+      : "Saved to Intervals.icu workout library; call schedule_workout to place it on a date.",
+    workout: summarizeIntervalsWorkout(readback, tz),
+  };
+}
+
+/**
+ * Schedule an existing Intervals.icu workout onto a specific date.
+ */
+async function scheduleWorkout(args, env) {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const workoutId = args?.workout_id !== undefined && args?.workout_id !== null ? String(args.workout_id).trim() : "";
+  if (!workoutId) return { error_code: "INVALID_ARGUMENT", error: "workout_id is required." };
+  if (!args?.target_date) return { error_code: "INVALID_ARGUMENT", error: "target_date is required." };
+
+  const targetDate = resolveDate(String(args.target_date), tz);
+  const idempotencyKey = args.idempotency_key ? String(args.idempotency_key).trim() : null;
+  const dryRun = Boolean(args.dry_run);
+
+  const source = await getWorkout({ workout_id: workoutId, source: "auto" }, env);
+  if (source?.error) return source;
+  const srcWorkout = source.workout;
+
+  const payload = {
+    category: "WORKOUT",
+    type: srcWorkout.type || "Run",
+    name: srcWorkout.name || `Workout ${workoutId}`,
+    start_date_local: `${targetDate}T00:00:00`,
+    description: srcWorkout.description || "",
+    ...(idempotencyKey ? { external_id: idempotencyKey } : {}),
+  };
+
+  if (dryRun) {
+    return {
+      dry_run: true,
+      source_workout_id: workoutId,
+      target_date: targetDate,
+      payload,
+      note: "Dry run only; nothing was scheduled on Intervals.icu.",
+    };
+  }
+
+  if (idempotencyKey) {
+    const existing = await fetchIntervals(
+      `/athlete/{athlete}/events?oldest=${targetDate}&newest=${targetDate}&category=WORKOUT`,
+      env
+    );
+    if (Array.isArray(existing)) {
+      const dup = existing.find((e) => e.external_id === idempotencyKey);
+      if (dup) {
+        return {
+          status: "already_exists",
+          deduplicated: true,
+          verified: true,
+          workout: summarizeIntervalsWorkout(dup, tz),
+        };
+      }
+    }
+  }
+
+  const bulk = await fetchIntervals("/athlete/{athlete}/events/bulk?upsert=true", env, {
+    method: "POST",
+    body: [payload],
+  });
+  if (bulk?.__upstreamError) {
+    return {
+      error_code: bulk.error_code || "UPSTREAM_ERROR",
+      error: upstreamError("intervals_schedule_workout", bulk),
+    };
+  }
+  const created = Array.isArray(bulk) ? bulk[0] : bulk;
+
+  let verified = false;
+  let readback = created;
+  if (created?.id !== undefined && created?.id !== null) {
+    const rb = await fetchIntervals(`/athlete/{athlete}/events/${encodeURIComponent(created.id)}`, env);
+    if (rb && !rb.__upstreamError && rb.id === created.id) {
+      verified = true;
+      readback = rb;
+    }
+  }
+
+  return {
+    status: "scheduled",
+    deduplicated: false,
+    verified,
+    workout: summarizeIntervalsWorkout(readback, tz),
+  };
+}
+
+/**
+ * List scheduled workouts on Intervals.icu for a date range.
+ */
+async function listScheduledWorkouts(args, env) {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const startDate = resolveDate(args?.start_date || "today", tz);
+  const endDate = args?.end_date ? resolveDate(String(args.end_date), tz) : shiftDate(startDate, 14);
+  const sportFilter = normalizeIntervalsSport(args?.sport_type);
+
+  const raw = await fetchIntervals(
+    `/athlete/{athlete}/events?oldest=${startDate}&newest=${endDate}&category=WORKOUT`,
+    env
+  );
+  if (raw?.__upstreamError) {
+    return {
+      error_code: raw.error_code || "UPSTREAM_ERROR",
+      error: upstreamError("intervals_list_events", raw),
+    };
+  }
+
+  const list = Array.isArray(raw) ? raw : [];
+  const filtered = sportFilter
+    ? list.filter((e) => String(e.type || "").toLowerCase() === sportFilter.toLowerCase())
+    : list;
+
+  const workouts = filtered.map((e) => summarizeIntervalsWorkout(e, tz));
+  return {
+    start_date: startDate,
+    end_date: endDate,
+    sport_type: sportFilter,
+    count: workouts.length,
+    workouts,
+  };
+}
+
+/**
+ * Read back a workout by ID (calendar event or library workout) for verification.
+ */
+async function getWorkout(args, env) {
+  const tz = env.TIMEZONE || "Asia/Taipei";
+  const workoutId = args?.workout_id !== undefined && args?.workout_id !== null ? String(args.workout_id).trim() : "";
+  if (!workoutId) return { error_code: "INVALID_ARGUMENT", error: "workout_id is required." };
+
+  const source = String(args?.source || "auto").trim().toLowerCase();
+  const encodedId = encodeURIComponent(workoutId);
+
+  if (source === "event" || source === "auto") {
+    const ev = await fetchIntervals(`/athlete/{athlete}/events/${encodedId}`, env);
+    if (ev && !ev.__upstreamError) {
+      return {
+        source: "event",
+        workout: summarizeIntervalsWorkout(ev, tz),
+        workout_doc: ev.workout_doc ?? null,
+      };
+    }
+    if (source === "event" || ev?.error_code === "MISSING_INTERVALS_API_KEY") {
+      return {
+        error_code: ev?.error_code || (ev?.status === 404 ? "WORKOUT_NOT_FOUND" : "UPSTREAM_ERROR"),
+        error: upstreamError("intervals_get_event", ev),
+      };
+    }
+  }
+
+  const lib = await fetchIntervals(`/athlete/{athlete}/workouts/${encodedId}`, env);
+  if (lib && !lib.__upstreamError) {
+    return {
+      source: "library",
+      workout: summarizeIntervalsWorkout(lib, tz),
+      workout_doc: lib.workout_doc ?? null,
+    };
+  }
+  return {
+    error_code: lib?.error_code || (lib?.status === 404 ? "WORKOUT_NOT_FOUND" : "UPSTREAM_ERROR"),
+    error: upstreamError("intervals_get_workout", lib) || `Workout ${workoutId} not found.`,
+  };
+}
+
 /**
  * Handle Streamable HTTP MCP JSON-RPC requests.
  */
@@ -2857,6 +3474,14 @@ async function handleMcpPost(request, env) {
         data = await getActivityCyclingMetrics(args.activity_id, env, args.detail);
       } else if (toolName === "get_fitness_metrics") {
         data = await getFitnessMetrics(args.target_date, env);
+      } else if (toolName === "create_running_workout") {
+        data = await createRunningWorkout(args, env);
+      } else if (toolName === "schedule_workout") {
+        data = await scheduleWorkout(args, env);
+      } else if (toolName === "list_scheduled_workouts") {
+        data = await listScheduledWorkouts(args, env);
+      } else if (toolName === "get_workout") {
+        data = await getWorkout(args, env);
       } else {
         return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
       }

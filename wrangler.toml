@@ -9,3 +9,5 @@ TIMEZONE = "Asia/Taipei"
 # Secrets to configure during Deploy to Cloudflare (or via `wrangler secret put`):
 # - GARMIN_PERSONAL_API_KEY: Your Garmin Connect Personal API Key
 # - MCP_ACCESS_TOKEN: Secret token to protect your personal MCP URL
+# - INTERVALS_ICU_API_KEY: Intervals.icu API Key (for creating/scheduling workouts synced to Garmin)
+# - INTERVALS_ICU_ATHLETE_ID: Optional Intervals.icu athlete ID (defaults to "0" = authenticated athlete)

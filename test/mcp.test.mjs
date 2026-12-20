@@ -53,6 +53,10 @@ test("handles MCP tools/list via ?token= query param", async () => {
     "get_activity_swimming_metrics",
     "get_activity_cycling_metrics",
     "get_fitness_metrics",
+    "create_running_workout",
+    "schedule_workout",
+    "list_scheduled_workouts",
+    "get_workout",
   ]);
 });
 
@@ -324,7 +328,7 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     );
   res = await callList(tokens.access_token);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).result.tools.length, 6);
+  assert.equal((await res.json()).result.tools.length, 10);
 
   // refresh token must NOT work as access token
   assert.equal((await callList(tokens.refresh_token)).status, 401);
