@@ -151,7 +151,7 @@ const MCP_TOOLS = [
   {
     name: "get_fitness_metrics",
     description:
-      "Read-only query of Garmin fitness metrics: precise VO2 max with 30-day daily trend, latest lactate threshold heart rate, lactate threshold pace (M'SS\"/km), and updated date.",
+      "Read-only query of Garmin fitness metrics: precise VO2 max with 30-day daily trend, latest lactate threshold heart rate, lactate threshold pace (M'SS\"/km), and aggregated training status (acute/chronic load, ACWR, optimal load range, load focus).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2790,8 +2790,166 @@ async function getActivityCyclingMetrics(activityIdInput, env, detailInput = "se
   return result;
 }
 
+const TRAINING_STATUS_ZH = {
+  PRODUCTIVE: "高效訓練",
+  MAINTAINING: "維持",
+  RECOVERY: "恢復",
+  UNPRODUCTIVE: "效率低落",
+  DETRAINING: "訓練中斷",
+  PEAKING: "巔峰狀態",
+  OVERREACHING: "過度訓練",
+  STRAINED: "負荷過重",
+  NO_STATUS: "無狀態",
+  PAUSED: "已暫停",
+};
+
+const TRAINING_STATUS_NUM_MAP = {
+  1: "DETRAINING",
+  2: "RECOVERY",
+  3: "MAINTAINING",
+  4: "PRODUCTIVE",
+  5: "PEAKING",
+  6: "OVERREACHING",
+  7: "UNPRODUCTIVE",
+  8: "STRAINED",
+  9: "NO_STATUS",
+};
+
+const ACWR_STATUS_ZH = {
+  OPTIMAL: "理想",
+  HIGH: "偏高",
+  VERY_HIGH: "過高",
+  LOW: "偏低",
+};
+
+/** Pick the primary (or latest) device entry from a Garmin deviceId-keyed map without exposing deviceId. */
+function pickPrimaryDeviceEntry(deviceMap) {
+  if (!deviceMap || typeof deviceMap !== "object" || Array.isArray(deviceMap)) return null;
+  const entries = Object.values(deviceMap).filter((v) => v && typeof v === "object");
+  if (!entries.length) return null;
+  const primary = entries.find((e) => e.primaryTrainingDevice === true);
+  if (primary) return primary;
+  return entries.sort((a, b) =>
+    String(b.calendarDate || "").localeCompare(String(a.calendarDate || ""))
+  )[0];
+}
+
+/** Normalize Garmin trainingStatus code & feedbackPhrase into canonical code + Traditional Chinese label. */
+function normalizeTrainingStatusCode(rawCode, feedbackPhrase) {
+  const phrase = String(feedbackPhrase || "").trim().toUpperCase();
+  for (const key of Object.keys(TRAINING_STATUS_ZH)) {
+    if (phrase === key || phrase.startsWith(`${key}_`)) {
+      return { status_code: key, status_label_zh: TRAINING_STATUS_ZH[key] };
+    }
+  }
+  if (typeof rawCode === "string" && rawCode.trim()) {
+    const upper = rawCode.trim().toUpperCase();
+    for (const key of Object.keys(TRAINING_STATUS_ZH)) {
+      if (upper === key || upper.startsWith(`${key}_`)) {
+        return { status_code: key, status_label_zh: TRAINING_STATUS_ZH[key] };
+      }
+    }
+    return { status_code: upper, status_label_zh: null };
+  }
+  if (typeof rawCode === "number" && TRAINING_STATUS_NUM_MAP[rawCode]) {
+    const key = TRAINING_STATUS_NUM_MAP[rawCode];
+    return { status_code: key, status_label_zh: TRAINING_STATUS_ZH[key] };
+  }
+  return { status_code: null, status_label_zh: null };
+}
+
+/** Parse /metrics-service/metrics/trainingstatus/aggregated/{date} without leaking deviceId. */
+function parseTrainingStatusAggregated(raw, targetDate) {
+  if (!raw || typeof raw !== "object" || raw.__upstreamError) {
+    return { training_status: null, error: null };
+  }
+  const tsMap = raw.mostRecentTrainingStatus?.latestTrainingStatusData;
+  const tsEntry = pickPrimaryDeviceEntry(tsMap);
+  const lbMap = raw.mostRecentTrainingLoadBalance?.metricsTrainingLoadBalanceDTOMap;
+  const lbEntry = pickPrimaryDeviceEntry(lbMap);
+
+  if (!tsEntry && !lbEntry) {
+    return { training_status: null, error: null };
+  }
+
+  const statusDate = formatDateOnly(pick(tsEntry?.calendarDate, lbEntry?.calendarDate));
+  // Guard: never impersonate a past target_date with a newer/future training status
+  if (statusDate && targetDate && statusDate > targetDate) {
+    return {
+      training_status: null,
+      error: `training_status: upstream returned status dated ${statusDate} which is after target_date ${targetDate}; omitted to avoid date mismatch`,
+    };
+  }
+
+  const rawCode = pick(tsEntry?.trainingStatus, null);
+  const feedbackPhrase = pick(tsEntry?.trainingStatusFeedbackPhrase, null);
+  const { status_code, status_label_zh } = normalizeTrainingStatusCode(rawCode, feedbackPhrase);
+
+  const acuteDto = tsEntry?.acuteTrainingLoadDTO || {};
+  const minChronic = roundNum(pick(acuteDto.minTrainingLoadChronic), 0);
+  const maxChronic = roundNum(pick(acuteDto.maxTrainingLoadChronic), 0);
+  const acwrStatus = pick(acuteDto.acwrStatus, null);
+  const acwrKey = acwrStatus ? String(acwrStatus).toUpperCase() : null;
+
+  const mkTargetRange = (minVal, maxVal) => {
+    const lo = roundNum(minVal, 0);
+    const hi = roundNum(maxVal, 0);
+    return lo !== null && hi !== null ? { min: lo, max: hi } : null;
+  };
+
+  let loadFocus = null;
+  if (lbEntry) {
+    const low = roundNum(lbEntry.monthlyLoadAerobicLow, 0);
+    const high = roundNum(lbEntry.monthlyLoadAerobicHigh, 0);
+    const ana = roundNum(lbEntry.monthlyLoadAnaerobic, 0);
+    if (low !== null || high !== null || ana !== null) {
+      loadFocus = {
+        aerobic_low: low,
+        aerobic_low_target: mkTargetRange(
+          lbEntry.monthlyLoadAerobicLowTargetMin,
+          lbEntry.monthlyLoadAerobicLowTargetMax
+        ),
+        aerobic_high: high,
+        aerobic_high_target: mkTargetRange(
+          lbEntry.monthlyLoadAerobicHighTargetMin,
+          lbEntry.monthlyLoadAerobicHighTargetMax
+        ),
+        anaerobic: ana,
+        anaerobic_target: mkTargetRange(
+          lbEntry.monthlyLoadAnaerobicTargetMin,
+          lbEntry.monthlyLoadAnaerobicTargetMax
+        ),
+        feedback_phrase: pick(lbEntry.trainingBalanceFeedbackPhrase, null),
+        calendar_date: formatDateOnly(lbEntry.calendarDate),
+      };
+    }
+  }
+
+  return {
+    training_status: {
+      status_code,
+      raw_status_code: rawCode,
+      status_label_zh,
+      feedback_phrase: feedbackPhrase,
+      calendar_date: statusDate,
+      since_date: formatDateOnly(tsEntry?.sinceDate),
+      matches_target_date: Boolean(statusDate && targetDate && statusDate === targetDate),
+      acute_load: roundNum(pick(acuteDto.dailyTrainingLoadAcute), 0),
+      chronic_load: roundNum(pick(acuteDto.dailyTrainingLoadChronic), 0),
+      acwr: roundNum(pick(acuteDto.dailyAcuteChronicWorkloadRatio), 2),
+      acwr_status: acwrStatus,
+      acwr_status_label_zh: acwrKey ? ACWR_STATUS_ZH[acwrKey] ?? null : null,
+      optimal_load_range:
+        minChronic !== null && maxChronic !== null ? { min: minChronic, max: maxChronic } : null,
+      load_focus: loadFocus,
+    },
+    error: null,
+  };
+}
+
 /**
- * Fetch precise VO2 max (30-day daily trend) and latest lactate threshold metrics (15m cache).
+ * Fetch precise VO2 max (30-day daily trend), latest lactate threshold metrics,
+ * and aggregated training status (15m cache).
  */
 async function getFitnessMetrics(targetDateInput, env) {
   const endDate = resolveDate(targetDateInput, env.TIMEZONE || "Asia/Taipei");
@@ -2801,14 +2959,17 @@ async function getFitnessMetrics(targetDateInput, env) {
 
   const startDate = shiftDate(endDate, -29);
 
-  const [maxMetData, ltData] = await Promise.all([
+  const [maxMetData, ltData, tsData] = await Promise.all([
     fetchGarmin(`/metrics-service/metrics/maxmet/daily/${startDate}/${endDate}`, env),
     fetchGarmin("/biometric-service/biometric/latestLactateThreshold", env),
+    fetchGarmin(`/metrics-service/metrics/trainingstatus/aggregated/${endDate}`, env),
   ]);
 
   const errors = {};
   const vo2Err = upstreamError("vo2_max", maxMetData);
   if (vo2Err) errors.vo2_max = vo2Err;
+  const tsErr = upstreamError("training_status", tsData);
+  if (tsErr) errors.training_status = tsErr;
 
   const ok = (r) => (r?.__upstreamError ? null : r);
   const maxMetRaw = ok(maxMetData);
@@ -2900,6 +3061,11 @@ async function getFitnessMetrics(targetDateInput, env) {
     }
   }
 
+  const parsedTs = tsErr
+    ? { training_status: null, error: null }
+    : parseTrainingStatusAggregated(ok(tsData), endDate);
+  if (parsedTs.error) errors.training_status = parsedTs.error;
+
   const result = {
     target_date: endDate,
     vo2_max: latestVo2 ? latestVo2.vo2_max : null,
@@ -2913,7 +3079,8 @@ async function getFitnessMetrics(targetDateInput, env) {
       allowDecimeterScale: true,
     }),
     lactate_threshold_updated_date: ltUpdatedDate,
-    updated_date: pick(ltUpdatedDate, latestVo2?.date),
+    training_status: parsedTs.training_status,
+    updated_date: pick(ltUpdatedDate, latestVo2?.date, parsedTs.training_status?.calendar_date),
   };
 
   if (Object.keys(errors).length) result.errors = errors;

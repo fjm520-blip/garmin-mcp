@@ -999,3 +999,129 @@ test("get_garmin_health handles HTTP 204 / empty JSON body gracefully", async ()
     globalThis.fetch = originalFetch;
   }
 });
+
+test("get_fitness_metrics parses training_status without deviceId, handles errors and past-date guard", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/personal-api-key/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-bearer" }), { status: 200 });
+    }
+    if (u.includes("/metrics-service/metrics/maxmet/daily/")) {
+      return new Response(
+        JSON.stringify([{ generic: { calendarDate: "2026-12-21", vo2MaxPreciseValue: 51.4 } }]),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/metrics-service/metrics/trainingstatus/aggregated/2026-12-21")) {
+      return new Response(
+        JSON.stringify({
+          mostRecentTrainingStatus: {
+            latestTrainingStatusData: {
+              "3456789012": {
+                deviceId: 3456789012,
+                primaryTrainingDevice: true,
+                calendarDate: "2026-12-21",
+                sinceDate: "2026-12-18",
+                trainingStatus: 4,
+                trainingStatusFeedbackPhrase: "PRODUCTIVE_1",
+                acuteTrainingLoadDTO: {
+                  dailyTrainingLoadAcute: 512,
+                  dailyTrainingLoadChronic: 460,
+                  dailyAcuteChronicWorkloadRatio: 1.11,
+                  acwrStatus: "OPTIMAL",
+                  minTrainingLoadChronic: 368,
+                  maxTrainingLoadChronic: 598,
+                },
+              },
+            },
+          },
+          mostRecentTrainingLoadBalance: {
+            metricsTrainingLoadBalanceDTOMap: {
+              "3456789012": {
+                deviceId: 3456789012,
+                primaryTrainingDevice: true,
+                calendarDate: "2026-12-21",
+                monthlyLoadAerobicLow: 620,
+                monthlyLoadAerobicLowTargetMin: 400,
+                monthlyLoadAerobicLowTargetMax: 800,
+                monthlyLoadAerobicHigh: 410,
+                monthlyLoadAerobicHighTargetMin: 300,
+                monthlyLoadAerobicHighTargetMax: 600,
+                monthlyLoadAnaerobic: 95,
+                monthlyLoadAnaerobicTargetMin: 50,
+                monthlyLoadAnaerobicTargetMax: 200,
+                trainingBalanceFeedbackPhrase: "LOAD_BALANCE_OPTIMAL",
+              },
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/metrics-service/metrics/trainingstatus/aggregated/2026-11-01")) {
+      // Simulate upstream returning today's status for a past date query
+      return new Response(
+        JSON.stringify({
+          mostRecentTrainingStatus: {
+            latestTrainingStatusData: {
+              "3456789012": {
+                deviceId: 3456789012,
+                primaryTrainingDevice: true,
+                calendarDate: "2026-12-21",
+                trainingStatus: 4,
+                trainingStatusFeedbackPhrase: "PRODUCTIVE_1",
+              },
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const call = async (date) => {
+      const req = new Request(
+        `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 20,
+            method: "tools/call",
+            params: { name: "get_fitness_metrics", arguments: { target_date: date } },
+          }),
+        }
+      );
+      const res = await worker.fetch(req, TEST_ENV);
+      const rpc = await res.json();
+      return rpc.result.content[0].text;
+    };
+
+    const rawText = await call("2026-12-21");
+    assert.equal(rawText.includes("3456789012"), false);
+    assert.equal(rawText.includes("deviceId"), false);
+    const d = JSON.parse(rawText);
+    assert.equal(d.vo2_max, 51.4);
+    assert.equal(d.training_status.status_code, "PRODUCTIVE");
+    assert.equal(d.training_status.status_label_zh, "高效訓練");
+    assert.equal(d.training_status.matches_target_date, true);
+    assert.equal(d.training_status.acute_load, 512);
+    assert.equal(d.training_status.chronic_load, 460);
+    assert.equal(d.training_status.acwr, 1.11);
+    assert.deepEqual(d.training_status.optimal_load_range, { min: 368, max: 598 });
+    assert.equal(d.training_status.load_focus.aerobic_low, 620);
+    assert.equal(d.training_status.load_focus.aerobic_high, 410);
+    assert.equal(d.training_status.load_focus.anaerobic, 95);
+
+    // Past date guard: must NOT impersonate 2026-11-01 with 2026-12-21 status
+    const past = JSON.parse(await call("2026-11-01"));
+    assert.equal(past.training_status, null);
+    assert.match(past.errors.training_status, /after target_date 2026-11-01/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
