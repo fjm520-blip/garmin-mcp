@@ -193,6 +193,12 @@ const MCP_TOOLS = [
           description:
             "Optional local date (YYYY-MM-DD, 'today', or 'yesterday') to schedule onto the calendar immediately (auto-syncs to Garmin). If omitted, saves to the workout library.",
         },
+        target_type: {
+          type: "string",
+          enum: ["PACE", "HR"],
+          description:
+            "Intervals.icu workout export target ('PACE' or 'HR') required for Garmin structured step sync. Auto-inferred from steps/description when omitted.",
+        },
         idempotency_key: {
           type: "string",
           description:
@@ -3540,6 +3546,79 @@ function compileRunningWorkoutText(steps, notes = "") {
   return { text: headerNote ? `${headerNote}\n\n${body}` : body };
 }
 
+/**
+ * Infer Intervals.icu event target ('PACE' | 'HR') from explicit target_type,
+ * structured steps (prioritizing main set), or rendered workout description text.
+ */
+function resolveIntervalsTargetType(explicitTarget, steps, renderedText) {
+  if (explicitTarget !== undefined && explicitTarget !== null && String(explicitTarget).trim() !== "") {
+    const t = String(explicitTarget).trim().toUpperCase();
+    if (t === "PACE" || t === "HR") return { target: t };
+    return { error: `target_type must be 'PACE' or 'HR', got '${explicitTarget}'.` };
+  }
+
+  const classifyStepTarget = (st) => {
+    const tt = String(st?.target_type || "").toLowerCase();
+    if (tt.startsWith("pace")) return "PACE";
+    if (tt.startsWith("hr")) return "HR";
+    return null;
+  };
+
+  if (Array.isArray(steps) && steps.length) {
+    const mainTargets = new Set();
+    const allTargets = new Set();
+    for (const s of steps) {
+      const t = String(s?.type || "active").toLowerCase();
+      if (t === "repeat" && Array.isArray(s.steps)) {
+        for (const sub of s.steps) {
+          const k = classifyStepTarget(sub);
+          if (k) {
+            allTargets.add(k);
+            const subType = String(sub?.type || "active").toLowerCase();
+            if (subType === "active") mainTargets.add(k);
+          }
+        }
+      } else {
+        const k = classifyStepTarget(s);
+        if (k) {
+          allTargets.add(k);
+          if (t === "active") mainTargets.add(k);
+        }
+      }
+    }
+    if (allTargets.size === 1) return { target: [...allTargets][0] };
+    if (mainTargets.size === 1) return { target: [...mainTargets][0] };
+    if (mainTargets.size > 1 || allTargets.size > 1) {
+      return {
+        error:
+          "Workout mixes both Pace and HR targets in the main set; please specify target_type ('PACE' or 'HR') explicitly.",
+      };
+    }
+    return { target: "PACE" };
+  }
+
+  const text = String(renderedText || "");
+  const hasPace = /\bPace\b|\/km\b/i.test(text);
+  const hasHr = /\bHR\b|\bbpm\b/i.test(text);
+  if (hasPace && !hasHr) return { target: "PACE" };
+  if (hasHr && !hasPace) return { target: "HR" };
+  if (hasPace && hasHr) {
+    // Check Main Set section specifically when both appear
+    const mainMatch = text.match(/Main\s*Set[^\n]*\n([\s\S]*?)(?:\n\n|$)/i);
+    if (mainMatch) {
+      const mHasPace = /\bPace\b|\/km\b/i.test(mainMatch[1]);
+      const mHasHr = /\bHR\b|\bbpm\b/i.test(mainMatch[1]);
+      if (mHasPace && !mHasHr) return { target: "PACE" };
+      if (mHasHr && !mHasPace) return { target: "HR" };
+    }
+    return {
+      error:
+        "Workout description mixes both Pace and HR targets; please specify target_type ('PACE' or 'HR') explicitly.",
+    };
+  }
+  return { target: "PACE" };
+}
+
 function summarizeIntervalsWorkout(ev, tz) {
   if (!ev || typeof ev !== "object") return null;
   return {
@@ -3548,6 +3627,7 @@ function summarizeIntervalsWorkout(ev, tz) {
     name: ev.name ?? null,
     type: ev.type ?? null,
     category: ev.category ?? null,
+    target: ev.target ?? null,
     start_date_local: ev.start_date_local ? formatIsoLocal(ev.start_date_local, tz) : null,
     moving_time_s: ev.moving_time ?? null,
     distance_m: ev.distance ?? null,
@@ -3571,6 +3651,10 @@ async function createRunningWorkout(args, env) {
   if (compiled.error) {
     return { error_code: "INVALID_WORKOUT_STEPS", error: compiled.error };
   }
+  const targetRes = resolveIntervalsTargetType(args.target_type, args.steps, compiled.text);
+  if (targetRes.error) {
+    return { error_code: "INVALID_ARGUMENT", error: targetRes.error };
+  }
 
   const scheduleDate = args.schedule_date ? resolveDate(String(args.schedule_date), tz) : null;
   const idempotencyKey = args.idempotency_key ? String(args.idempotency_key).trim() : null;
@@ -3580,6 +3664,7 @@ async function createRunningWorkout(args, env) {
     ? {
         category: "WORKOUT",
         type: "Run",
+        target: targetRes.target,
         name,
         start_date_local: `${scheduleDate}T00:00:00`,
         description: compiled.text,
@@ -3587,6 +3672,7 @@ async function createRunningWorkout(args, env) {
       }
     : {
         type: "Run",
+        target: targetRes.target,
         name,
         description: compiled.text,
       };
@@ -3689,9 +3775,15 @@ async function scheduleWorkout(args, env) {
   if (source?.error) return source;
   const srcWorkout = source.workout;
 
+  const srcTarget = srcWorkout.target
+    ? { target: srcWorkout.target }
+    : resolveIntervalsTargetType(args.target_type, null, srcWorkout.description);
+  const resolvedTarget = srcTarget.target || "PACE";
+
   const payload = {
     category: "WORKOUT",
     type: srcWorkout.type || "Run",
+    target: resolvedTarget,
     name: srcWorkout.name || `Workout ${workoutId}`,
     start_date_local: `${targetDate}T00:00:00`,
     description: srcWorkout.description || "",
