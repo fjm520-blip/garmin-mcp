@@ -4,6 +4,8 @@
  */
 
 const GARMIN_BASE_URL = "https://personal.connectapi.garmin.com";
+const GARMIN_CONNECT_API_URL = "https://connectapi.garmin.com";
+const GARMIN_APP_UA = "com.garmin.android.apps.connectmobile";
 const INTERVALS_BASE_URL = "https://intervals.icu/api/v1";
 const TOKEN_TTL_MS = 5.5 * 60 * 60 * 1000; // Refresh slightly before 6h expiry
 const ACTIVITY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Completed activities & FIT parses are immutable
@@ -2948,6 +2950,74 @@ function parseTrainingStatusAggregated(raw, targetDate) {
 }
 
 /**
+ * Fetch a Garmin endpoint with custom base URL / headers (with single 401 retry).
+ */
+async function fetchGarminWithOptions(path, env, { baseUrl = GARMIN_BASE_URL, userAgent = null } = {}) {
+  const doFetch = async (token) => {
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+    };
+    if (userAgent) headers["User-Agent"] = userAgent;
+    return fetch(`${baseUrl}${path}`, { headers });
+  };
+
+  let token = await getGarminToken(env, false);
+  let resp = await doFetch(token);
+
+  if (resp.status === 401 && baseUrl === GARMIN_BASE_URL) {
+    token = await getGarminToken(env, true);
+    resp = await doFetch(token);
+  }
+
+  if (!resp.ok) {
+    let detail = "";
+    try {
+      detail = (await resp.text()).slice(0, 200);
+    } catch {
+      // ignore
+    }
+    return { __upstreamError: true, status: resp.status, detail };
+  }
+  if (resp.status === 204 || resp.status === 205) return null;
+  const text = await resp.text();
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    return {
+      __upstreamError: true,
+      status: resp.status,
+      detail: `Invalid JSON response (${err.message}): ${text.slice(0, 200)}`,
+    };
+  }
+}
+
+/**
+ * Try trainingstatus/aggregated on personal.connectapi.garmin.com first;
+ * if 404, retry against connectapi.garmin.com with Garmin Connect App User-Agent.
+ */
+async function fetchTrainingStatusAggregated(endDate, env) {
+  const path = `/metrics-service/metrics/trainingstatus/aggregated/${endDate}`;
+  const personal = await fetchGarmin(path, env);
+  if (!personal?.__upstreamError || personal.status !== 404) {
+    return personal;
+  }
+  const connect = await fetchGarminWithOptions(path, env, {
+    baseUrl: GARMIN_CONNECT_API_URL,
+    userAgent: GARMIN_APP_UA,
+  });
+  if (!connect?.__upstreamError) {
+    return connect;
+  }
+  return {
+    __upstreamError: true,
+    status: connect.status,
+    detail: `personal.connectapi HTTP 404; connectapi (App UA) HTTP ${connect.status}${connect.detail ? ` ${connect.detail}` : ""}`,
+  };
+}
+
+/**
  * Fetch precise VO2 max (30-day daily trend), latest lactate threshold metrics,
  * and aggregated training status (15m cache).
  */
@@ -2962,7 +3032,7 @@ async function getFitnessMetrics(targetDateInput, env) {
   const [maxMetData, ltData, tsData] = await Promise.all([
     fetchGarmin(`/metrics-service/metrics/maxmet/daily/${startDate}/${endDate}`, env),
     fetchGarmin("/biometric-service/biometric/latestLactateThreshold", env),
-    fetchGarmin(`/metrics-service/metrics/trainingstatus/aggregated/${endDate}`, env),
+    fetchTrainingStatusAggregated(endDate, env),
   ]);
 
   const errors = {};
