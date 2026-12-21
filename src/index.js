@@ -3027,8 +3027,157 @@ async function fetchTrainingStatusAggregated(endDate, env) {
 }
 
 /**
+ * Estimate Training Status (acute/chronic load, ACWR, optimal load range, load focus, status)
+ * strictly up to targetDate using past 28-day activities' activityTrainingLoad, VO2 trend, and HRV.
+ */
+async function estimateTrainingStatusFromActivities(endDate, vo2MaxTrend, env) {
+  const startDate28 = shiftDate(endDate, -27);
+  const startDate7 = shiftDate(endDate, -6);
+
+  const [actsRaw, hrvRaw] = await Promise.all([
+    fetchGarmin(
+      `/activitylist-service/activities/search/activities?start=0&limit=100&startDate=${startDate28}&endDate=${endDate}`,
+      env
+    ),
+    fetchGarmin(`/hrv-service/hrv/${endDate}`, env),
+  ]);
+
+  if (actsRaw?.__upstreamError || !Array.isArray(actsRaw)) {
+    return {
+      training_status: null,
+      error: upstreamError("training_status_estimate", actsRaw) || "Unable to fetch 28-day activities for estimation",
+    };
+  }
+
+  let acuteLoad = 0;
+  let total28Load = 0;
+  let count7 = 0;
+  let count28 = 0;
+  let aeroLow = 0;
+  let aeroHigh = 0;
+  let anaerobic = 0;
+
+  for (const act of actsRaw) {
+    const actDate = formatDateOnly(act.startTimeLocal);
+    if (!actDate || actDate < startDate28 || actDate > endDate) continue;
+    const load = typeof act.activityTrainingLoad === "number" && act.activityTrainingLoad > 0
+      ? act.activityTrainingLoad
+      : 0;
+    count28++;
+    total28Load += load;
+    if (actDate >= startDate7) {
+      count7++;
+      acuteLoad += load;
+    }
+
+    if (load > 0) {
+      const aTe = typeof act.aerobicTrainingEffect === "number" ? act.aerobicTrainingEffect : 0;
+      const anTe = typeof act.anaerobicTrainingEffect === "number" ? act.anaerobicTrainingEffect : 0;
+      const label = String(act.trainingEffectLabel || "").toUpperCase();
+      if (anTe >= 2.0) {
+        const anShare = Math.min(0.6, anTe / Math.max(aTe + anTe, 1));
+        anaerobic += load * anShare;
+        aeroHigh += load * (1 - anShare);
+      } else if (
+        label.includes("TEMPO") ||
+        label.includes("THRESHOLD") ||
+        label.includes("VO2") ||
+        aTe >= 3.2
+      ) {
+        aeroHigh += load;
+      } else {
+        aeroLow += load;
+      }
+    }
+  }
+
+  const chronicLoad = total28Load / 4; // 7-day equivalent chronic baseline over 28 days
+  const acwr = chronicLoad > 0 ? roundNum(acuteLoad / chronicLoad, 2) : null;
+
+  let acwrStatus = null;
+  if (acwr !== null) {
+    if (acwr > 1.5) acwrStatus = "VERY_HIGH";
+    else if (acwr > 1.3) acwrStatus = "HIGH";
+    else if (acwr < 0.8) acwrStatus = "LOW";
+    else acwrStatus = "OPTIMAL";
+  }
+
+  let vo2TrendDir = "steady";
+  if (Array.isArray(vo2MaxTrend) && vo2MaxTrend.length >= 2) {
+    const delta = vo2MaxTrend[vo2MaxTrend.length - 1].vo2_max - vo2MaxTrend[0].vo2_max;
+    if (delta >= 0.3) vo2TrendDir = "increasing";
+    else if (delta <= -0.3) vo2TrendDir = "decreasing";
+  }
+
+  const hrvStatus = !hrvRaw?.__upstreamError ? (hrvRaw?.hrvSummary?.status || null) : null;
+  const hrvUpper = String(hrvStatus || "").toUpperCase();
+  const hrvStressed = hrvUpper === "LOW" || hrvUpper === "POOR" || hrvUpper === "UNBALANCED";
+
+  let statusCode = "NO_STATUS";
+  if (count28 === 0) {
+    statusCode = "NO_STATUS";
+  } else if (acuteLoad === 0) {
+    statusCode = "DETRAINING";
+  } else if (acwr !== null && acwr > 1.5) {
+    statusCode = "OVERREACHING";
+  } else if (acwr !== null && acwr >= 1.2 && hrvStressed) {
+    statusCode = "STRAINED";
+  } else if (acwr !== null && acwr < 0.8) {
+    statusCode = vo2TrendDir === "decreasing" ? "DETRAINING" : "RECOVERY";
+  } else if (acwr !== null && acwr >= 0.8 && acwr <= 1.3) {
+    if (vo2TrendDir === "increasing") statusCode = "PRODUCTIVE";
+    else if (vo2TrendDir === "decreasing") statusCode = "UNPRODUCTIVE";
+    else statusCode = "MAINTAINING";
+  } else {
+    statusCode = "MAINTAINING";
+  }
+
+  const baseZh = TRAINING_STATUS_ZH[statusCode] || statusCode;
+  return {
+    training_status: {
+      source: "estimated_from_activities",
+      is_estimated: true,
+      status_code: statusCode,
+      raw_status_code: null,
+      status_label_zh: `${baseZh}（推估）`,
+      feedback_phrase: null,
+      calendar_date: endDate,
+      since_date: null,
+      matches_target_date: true,
+      acute_load: roundNum(acuteLoad, 0),
+      chronic_load: roundNum(chronicLoad, 0),
+      acwr,
+      acwr_status: acwrStatus,
+      acwr_status_label_zh: acwrStatus ? ACWR_STATUS_ZH[acwrStatus] ?? null : null,
+      optimal_load_range:
+        chronicLoad > 0
+          ? { min: Math.round(chronicLoad * 0.8), max: Math.round(chronicLoad * 1.3) }
+          : null,
+      load_focus: {
+        aerobic_low: roundNum(aeroLow, 0),
+        aerobic_low_target: null,
+        aerobic_high: roundNum(aeroHigh, 0),
+        aerobic_high_target: null,
+        anaerobic: roundNum(anaerobic, 0),
+        anaerobic_target: null,
+        feedback_phrase: null,
+        calendar_date: endDate,
+      },
+      estimation_basis: {
+        window_days: 28,
+        activities_7d_count: count7,
+        activities_28d_count: count28,
+        vo2_trend: vo2TrendDir,
+        hrv_status: hrvStatus,
+      },
+    },
+    error: null,
+  };
+}
+
+/**
  * Fetch precise VO2 max (30-day daily trend), latest lactate threshold metrics,
- * and aggregated training status (15m cache).
+ * and training status (official when available, otherwise estimated from 28-day activities + HRV + VO2 trend).
  */
 async function getFitnessMetrics(targetDateInput, env) {
   const endDate = resolveDate(targetDateInput, env.TIMEZONE || "Asia/Taipei");
@@ -3041,14 +3190,13 @@ async function getFitnessMetrics(targetDateInput, env) {
   const [maxMetData, ltData, tsData] = await Promise.all([
     fetchGarmin(`/metrics-service/metrics/maxmet/daily/${startDate}/${endDate}`, env),
     fetchGarmin("/biometric-service/biometric/latestLactateThreshold", env),
-    fetchTrainingStatusAggregated(endDate, env),
+    fetchGarmin(`/metrics-service/metrics/trainingstatus/aggregated/${endDate}`, env),
   ]);
 
   const errors = {};
   const vo2Err = upstreamError("vo2_max", maxMetData);
   if (vo2Err) errors.vo2_max = vo2Err;
   const tsErr = upstreamError("training_status", tsData);
-  if (tsErr) errors.training_status = tsErr;
 
   const ok = (r) => (r?.__upstreamError ? null : r);
   const maxMetRaw = ok(maxMetData);
@@ -3140,9 +3288,21 @@ async function getFitnessMetrics(targetDateInput, env) {
     }
   }
 
-  const parsedTs = tsErr
+  let parsedTs = tsErr
     ? { training_status: null, error: null }
     : parseTrainingStatusAggregated(ok(tsData), endDate);
+  if (parsedTs.training_status) {
+    parsedTs.training_status.source = "garmin_official";
+    parsedTs.training_status.is_estimated = false;
+  } else if (tsErr) {
+    // Official endpoint unavailable on Garmin Personal API -> fall back to transparent 28-day estimation
+    const est = await estimateTrainingStatusFromActivities(endDate, vo2MaxTrend, env);
+    if (est.training_status) {
+      parsedTs = est;
+    } else {
+      errors.training_status = tsErr;
+    }
+  }
   if (parsedTs.error) errors.training_status = parsedTs.error;
 
   const result = {
