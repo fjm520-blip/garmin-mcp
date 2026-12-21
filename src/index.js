@@ -2949,16 +2949,25 @@ function parseTrainingStatusAggregated(raw, targetDate) {
   };
 }
 
+const GARMIN_APP_HEADERS = {
+  "User-Agent": GARMIN_APP_UA,
+  "DI-Backend": "connectapi.garmin.com",
+  "X-Garmin-User-Agent": "com.garmin.android.apps.connectmobile/5.7.2.1",
+  "X-App-Ver": "5.7.2.1",
+  "X-GCExperience": "GC5",
+  NK: "NT",
+};
+
 /**
  * Fetch a Garmin endpoint with custom base URL / headers (with single 401 retry).
  */
-async function fetchGarminWithOptions(path, env, { baseUrl = GARMIN_BASE_URL, userAgent = null } = {}) {
+async function fetchGarminWithOptions(path, env, { baseUrl = GARMIN_BASE_URL, extraHeaders = null } = {}) {
   const doFetch = async (token) => {
     const headers = {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
+      ...(extraHeaders || {}),
     };
-    if (userAgent) headers["User-Agent"] = userAgent;
     return fetch(`${baseUrl}${path}`, { headers });
   };
 
@@ -3005,7 +3014,7 @@ async function fetchTrainingStatusAggregated(endDate, env) {
   }
   const connect = await fetchGarminWithOptions(path, env, {
     baseUrl: GARMIN_CONNECT_API_URL,
-    userAgent: GARMIN_APP_UA,
+    extraHeaders: GARMIN_APP_HEADERS,
   });
   if (!connect?.__upstreamError) {
     return connect;
