@@ -1125,3 +1125,65 @@ test("get_fitness_metrics parses training_status without deviceId, handles error
     globalThis.fetch = originalFetch;
   }
 });
+
+test("create_running_workout enforces HR<=155 cap for M-pace workouts", async () => {
+  const callCreate = async (args) => {
+    const req = new Request(
+      `https://example.workers.dev/mcp?token=${TEST_ENV.MCP_ACCESS_TOKEN}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: { name: "create_running_workout", arguments: args },
+        }),
+      }
+    );
+    const res = await worker.fetch(req, TEST_ENV);
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    assert.equal(rpc.result.isError, undefined);
+    return JSON.parse(rpc.result.content[0].text);
+  };
+
+  // 1. M-pace workout with pace_per_km active step -> auto-converted to 135-155bpm HR + pace preserved in note
+  const mPace = await callCreate({
+    name: "週日 M速跑 16km",
+    dry_run: true,
+    steps: [
+      { type: "warmup", duration_sec: 600, target_type: "hr_zone", target_value: "Z2" },
+      { type: "active", distance_m: 16000, target_type: "pace_per_km", target_low: "4:55", target_high: "5:05" },
+      { type: "cooldown", duration_sec: 600, target_type: "hr_zone", target_value: "Z1" },
+    ],
+  });
+  assert.equal(mPace.payload.target, "HR");
+  assert.match(mPace.policy_applied, /135-155 bpm/);
+  assert.match(mPace.rendered_description, /M速 4:55-5:05\/km HR<=155 16km 135-155bpm HR/);
+
+  // 2. Non-M-pace workout remains PACE
+  const threshold = await callCreate({
+    name: "週二 T速間歇 5x1km",
+    dry_run: true,
+    steps: [
+      { type: "active", distance_m: 1000, target_type: "pace_per_km", target_low: "4:15", target_high: "4:25" },
+    ],
+  });
+  assert.equal(threshold.payload.target, "PACE");
+  assert.equal(threshold.policy_applied, undefined);
+  assert.match(threshold.rendered_description, /1km 4:15-4:25\/km Pace/);
+
+  // 3. Explicit target_type: "PACE" overrides M-pace auto-conversion
+  const explicitPace = await callCreate({
+    name: "M速跑測試",
+    target_type: "PACE",
+    dry_run: true,
+    steps: [
+      { type: "active", distance_m: 5000, target_type: "pace_per_km", target_value: "5:00" },
+    ],
+  });
+  assert.equal(explicitPace.payload.target, "PACE");
+  assert.equal(explicitPace.policy_applied, undefined);
+});
+

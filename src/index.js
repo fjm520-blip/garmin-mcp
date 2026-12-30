@@ -168,7 +168,7 @@ const MCP_TOOLS = [
   {
     name: "create_running_workout",
     description:
-      "Create a structured running workout (via Intervals.icu API, auto-synced to Garmin Connect) with HR/pace targets, repeat intervals, time/distance end conditions, optional scheduling, dry_run preview, idempotency_key dedup, and post-create read-back verification.",
+      "Create a structured running workout (via Intervals.icu API, auto-synced to Garmin Connect) with HR/pace targets, repeat intervals, time/distance end conditions, optional scheduling, dry_run preview, idempotency_key dedup, and post-create read-back verification. Policy: for M-pace (M速跑 / 馬拉松配速) workouts, active steps default to HR target capped at 155 bpm (135-155bpm HR) with target_type 'HR', preserving any pace target in step note.",
     inputSchema: {
       type: "object",
       required: ["name"],
@@ -197,7 +197,7 @@ const MCP_TOOLS = [
           type: "string",
           enum: ["PACE", "HR"],
           description:
-            "Intervals.icu workout export target ('PACE' or 'HR') required for Garmin structured step sync. Auto-inferred from steps/description when omitted.",
+            "Intervals.icu workout export target ('PACE' or 'HR') required for Garmin structured step sync. Auto-inferred from steps/description when omitted (defaults to 'HR' for M-pace workouts).",
         },
         idempotency_key: {
           type: "string",
@@ -3637,6 +3637,117 @@ function summarizeIntervalsWorkout(ev, tz) {
   };
 }
 
+const M_PACE_HR_CAP_LOW = 135;
+const M_PACE_HR_CAP_HIGH = 155;
+
+function isMPaceWorkoutName(name) {
+  const s = String(name || "").trim();
+  if (!s) return false;
+  return /(?:^|[\s_\-（(【\[0-9])M\s*[-]?\s*(?:速跑|速|配速|pace)(?:$|[\s_\-）)】\]0-9km]|(?=[A-Za-z0-9\u4e00-\u9fff]))|馬拉松配速|marathon\s*pace/i.test(
+    s
+  );
+}
+
+function formatPaceRefForNote(step) {
+  const tt = String(step?.target_type || "").trim().toLowerCase();
+  const fmt = (v) => {
+    if (typeof v === "number" && v > 0) {
+      const m = Math.floor(Math.round(v) / 60);
+      const s = Math.round(v) % 60;
+      return `${m}:${String(s).padStart(2, "0")}`;
+    }
+    return String(v || "").trim().replace(/'/g, ":").replace(/"/g, "").replace(/\/km$/i, "");
+  };
+  if (tt === "pace_per_km") {
+    if (step.target_low !== undefined && step.target_high !== undefined) {
+      return `M速 ${fmt(step.target_low)}-${fmt(step.target_high)}/km`;
+    }
+    if (step.target_value !== undefined) {
+      return `M速 ${fmt(step.target_value)}/km`;
+    }
+  } else if (tt === "pace_zone" && step.target_value !== undefined) {
+    const z = String(step.target_value).trim().toUpperCase();
+    return `M速 ${z.startsWith("Z") ? z : `Z${z}`}`;
+  } else if (tt === "pace_pct") {
+    if (typeof step.target_low === "number" && typeof step.target_high === "number") {
+      return `M速 ${Math.round(step.target_low)}-${Math.round(step.target_high)}% Pace`;
+    }
+    if (typeof step.target_value === "number") {
+      return `M速 ${Math.round(step.target_value)}% Pace`;
+    }
+  }
+  return "";
+}
+
+/**
+ * Enforce Approach 2 for M-pace workouts: active steps use HR target capped at 155 bpm
+ * (target: "HR") and preserve any pace target in the step note.
+ */
+function applyMPaceHrCapPolicy(name, steps, explicitTarget) {
+  const explicit =
+    explicitTarget !== undefined && explicitTarget !== null && String(explicitTarget).trim() !== ""
+      ? String(explicitTarget).trim().toUpperCase()
+      : null;
+
+  if (!isMPaceWorkoutName(name) || explicit === "PACE") {
+    return { steps, targetType: explicitTarget, applied: false };
+  }
+  if (!Array.isArray(steps) || !steps.length) {
+    return { steps, targetType: explicitTarget, applied: false };
+  }
+
+  let modified = false;
+  const transformStep = (st) => {
+    if (!st || typeof st !== "object") return st;
+    const t = String(st.type || "active").trim().toLowerCase();
+    if (t === "repeat" && Array.isArray(st.steps)) {
+      return { ...st, steps: st.steps.map(transformStep) };
+    }
+    if (t !== "active") return { ...st };
+
+    const next = { ...st };
+    const tt = String(next.target_type || "none").trim().toLowerCase();
+    if (tt.startsWith("pace") || tt === "none") {
+      const paceRef = formatPaceRefForNote(next);
+      const existingNote = next.note ? String(next.note).trim() : "";
+      const noteParts = [existingNote, paceRef, `HR<=${M_PACE_HR_CAP_HIGH}`].filter(Boolean);
+      // Avoid duplicating HR<=155 if already present
+      const deduped = [];
+      for (const p of noteParts) {
+        if (!deduped.some((x) => x.includes(p))) deduped.push(p);
+      }
+      next.note = deduped.join(" ");
+      next.target_type = "hr_bpm";
+      next.target_low = M_PACE_HR_CAP_LOW;
+      next.target_high = M_PACE_HR_CAP_HIGH;
+      delete next.target_value;
+      modified = true;
+    } else if (tt === "hr_bpm") {
+      if (typeof next.target_high === "number" && next.target_high > M_PACE_HR_CAP_HIGH) {
+        next.target_high = M_PACE_HR_CAP_HIGH;
+        next.target_low =
+          typeof next.target_low === "number"
+            ? Math.min(next.target_low, M_PACE_HR_CAP_LOW)
+            : M_PACE_HR_CAP_LOW;
+        modified = true;
+      } else if (typeof next.target_value === "number" && next.target_value > M_PACE_HR_CAP_HIGH) {
+        next.target_low = M_PACE_HR_CAP_LOW;
+        next.target_high = M_PACE_HR_CAP_HIGH;
+        delete next.target_value;
+        modified = true;
+      }
+    }
+    return next;
+  };
+
+  const nextSteps = steps.map(transformStep);
+  return {
+    steps: nextSteps,
+    targetType: explicit || "HR",
+    applied: modified,
+  };
+}
+
 /**
  * Create a structured running workout (optionally scheduled on a date) with dry_run,
  * idempotency_key dedup, and post-create read-back verification.
@@ -3647,11 +3758,12 @@ async function createRunningWorkout(args, env) {
   if (!name) {
     return { error_code: "INVALID_ARGUMENT", error: "name is required." };
   }
-  const compiled = compileRunningWorkoutText(args.steps, args.description);
+  const mPacePolicy = applyMPaceHrCapPolicy(name, args.steps, args.target_type);
+  const compiled = compileRunningWorkoutText(mPacePolicy.steps, args.description);
   if (compiled.error) {
     return { error_code: "INVALID_WORKOUT_STEPS", error: compiled.error };
   }
-  const targetRes = resolveIntervalsTargetType(args.target_type, args.steps, compiled.text);
+  const targetRes = resolveIntervalsTargetType(mPacePolicy.targetType, mPacePolicy.steps, compiled.text);
   if (targetRes.error) {
     return { error_code: "INVALID_ARGUMENT", error: targetRes.error };
   }
@@ -3683,6 +3795,11 @@ async function createRunningWorkout(args, env) {
       target: scheduleDate ? "calendar_event" : "workout_library",
       payload,
       rendered_description: compiled.text,
+      ...(mPacePolicy.applied
+        ? {
+            policy_applied: `M-pace HR cap (${M_PACE_HR_CAP_LOW}-${M_PACE_HR_CAP_HIGH} bpm, target: HR; pace target preserved in step note).`,
+          }
+        : {}),
       note: "Dry run only; nothing was written to Intervals.icu.",
     };
   }
@@ -3751,6 +3868,11 @@ async function createRunningWorkout(args, env) {
     status: scheduleDate ? "created_and_scheduled" : "created_in_library",
     deduplicated: false,
     verified,
+    ...(mPacePolicy.applied
+      ? {
+          policy_applied: `M-pace HR cap (${M_PACE_HR_CAP_LOW}-${M_PACE_HR_CAP_HIGH} bpm, target: HR; pace target preserved in step note).`,
+        }
+      : {}),
     garmin_sync_note: scheduleDate
       ? "Saved to Intervals.icu calendar; Garmin Connect will auto-sync if Garmin Calendar sync is enabled in Intervals.icu Settings."
       : "Saved to Intervals.icu workout library; call schedule_workout to place it on a date.",

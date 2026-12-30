@@ -43,6 +43,10 @@ Project guidelines and architecture reference for the `garmin-mcp` Cloudflare Wo
   - Synced workouts appear in Garmin Connect **Calendar** (and Watch → Training Calendar), not the personal Workouts library.
   - Each step supports only one target metric (HR **or** Pace, not both).
   - Zone targets (`Z1 HR`, `Z2 HR`) export to Garmin FIT as custom BPM ranges derived from the athlete's Intervals.icu Run HR zones.
+- **M-Pace Workout Policy (User Preference)**:
+  - All M-pace running workouts (`M速跑` / `M配速` / `M pace` / `馬拉松配速`) **must** use **HR target capped at 155 bpm** (`target: "HR"`, active steps `135-155bpm HR`) so Garmin Watch alerts when HR exceeds 155 bpm.
+  - Put the target M pace in the step `note` (e.g. `M速 4:55-5:05/km HR<=155`) for reference.
+  - `create_running_workout` automatically enforces this for M-pace `steps` (converting pace/untargeted `active` steps to `135-155bpm HR` and preserving pace in `note`) unless `target_type: "PACE"` is explicitly passed.
 
 ## 5. Conventions & Testing
 - Keep response fields identical whether `activity_id` is provided or omitted.
